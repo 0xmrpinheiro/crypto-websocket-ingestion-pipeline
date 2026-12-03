@@ -77,18 +77,6 @@ impl CircuitBreaker {
             CircuitState::HalfOpen => true,
         }
     }
-
-    pub fn transition_from_half_open(&self, success: bool) {
-        let mut state = self.state.write();
-        if success {
-            *state = CircuitState::Closed;
-            *self.failure_count.write() = 0;
-            *self.last_failure_time.write() = None;
-        } else {
-            *state = CircuitState::Open;
-            *self.last_failure_time.write() = Some(Instant::now());
-        }
-    }
 }
 
 #[cfg(test)]

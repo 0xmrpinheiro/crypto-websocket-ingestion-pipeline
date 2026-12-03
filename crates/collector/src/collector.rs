@@ -1,7 +1,7 @@
 use crate::config::CollectorConfig;
 use crate::connection::ConnectionManager;
 use crate::tls::client_config;
-use crypto_shared::{CircuitBreaker, Deduplicator, Metrics, NormalizedMessage, RateLimiterManager};
+use crypto_shared::{CircuitBreaker, Deduplicator, Metrics, NormalizedMessage};
 use futures::{stream::StreamExt, SinkExt};
 use rdkafka::config::ClientConfig;
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -17,7 +17,6 @@ pub struct Collector {
     kafka_producer: FutureProducer,
     deduplicator: Arc<Deduplicator>,
     circuit_breaker: Arc<CircuitBreaker>,
-    rate_limiter: Arc<RateLimiterManager>,
     metrics: Arc<Metrics>,
     tls: Arc<rustls::ClientConfig>,
 }
@@ -29,7 +28,7 @@ impl Collector {
         metrics: Metrics,
     ) -> anyhow::Result<Self> {
         let kafka_producer: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", &config.kafka_brokers.join(","))
+            .set("bootstrap.servers", config.kafka_brokers.join(","))
             .set("message.timeout.ms", "5000")
             .set("compression.codec", "snappy")
             .set("batch.size", "10000")
@@ -44,7 +43,6 @@ impl Collector {
             kafka_producer,
             deduplicator: Arc::new(Deduplicator::new(100_000, Duration::from_secs(300))),
             circuit_breaker: Arc::new(CircuitBreaker::new(5, Duration::from_secs(30))),
-            rate_limiter: Arc::new(RateLimiterManager::new()),
             metrics: Arc::new(metrics),
             tls,
         })
@@ -146,7 +144,6 @@ impl Collector {
         let topic = match msg {
             NormalizedMessage::OrderBook(_) => &self.config.kafka_topic_order_books,
             NormalizedMessage::Trade(_) => &self.config.kafka_topic_trades,
-            NormalizedMessage::Heartbeat(_) => return Ok(()),
         };
 
         let payload = serde_json::to_string(msg)?;

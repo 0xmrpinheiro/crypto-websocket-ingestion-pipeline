@@ -6,14 +6,12 @@
 mod circuit_breaker;
 mod dedup;
 mod metrics;
-mod rate_limiter;
 mod types;
 
 pub use circuit_breaker::{CircuitBreaker, CircuitState};
 pub use dedup::Deduplicator;
 pub use metrics::Metrics;
-pub use rate_limiter::{RateLimiter, RateLimiterManager};
 pub use types::{
-    BinanceOrderBook, BinanceStreamData, BinanceStreamEvent, BinanceTrade, Heartbeat,
-    NormalizedMessage, OrderBookUpdate, OrderLevel, Trade,
+    BinanceOrderBook, BinanceStreamData, BinanceStreamEvent, BinanceTrade, NormalizedMessage,
+    OrderBookUpdate, OrderLevel, Trade,
 };

@@ -16,7 +16,7 @@ impl ConnectionManager {
         let max = self.config.reconnect_max_delay_ms;
         let capped = attempts.min(32);
         let delay = base * (1u64 << capped);
-        std::time::Duration::from_millis(delay.min(max) as u64)
+        std::time::Duration::from_millis(delay.min(max))
     }
 
     pub fn reset_backoff(&self) {

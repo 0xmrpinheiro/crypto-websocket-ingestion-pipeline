@@ -30,19 +30,11 @@ pub struct Trade {
     pub is_buyer_maker: bool,
 }
 
-/// A heartbeat message indicating the stream is alive.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Heartbeat {
-    pub stream_id: String,
-    pub timestamp: i64,
-}
-
 /// An enum representing all normalized message types in the pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum NormalizedMessage {
     OrderBook(OrderBookUpdate),
     Trade(Trade),
-    Heartbeat(Heartbeat),
 }
 
 impl NormalizedMessage {
@@ -50,7 +42,6 @@ impl NormalizedMessage {
         match self {
             NormalizedMessage::OrderBook(ob) => &ob.stream_id,
             NormalizedMessage::Trade(t) => &t.stream_id,
-            NormalizedMessage::Heartbeat(h) => &h.stream_id,
         }
     }
 
@@ -58,7 +49,6 @@ impl NormalizedMessage {
         match self {
             NormalizedMessage::OrderBook(ob) => Some(&ob.symbol),
             NormalizedMessage::Trade(t) => Some(&t.symbol),
-            NormalizedMessage::Heartbeat(_) => None,
         }
     }
 
@@ -66,7 +56,6 @@ impl NormalizedMessage {
         match self {
             NormalizedMessage::OrderBook(ob) => ob.timestamp,
             NormalizedMessage::Trade(t) => t.timestamp,
-            NormalizedMessage::Heartbeat(h) => h.timestamp,
         }
     }
 
@@ -79,7 +68,6 @@ impl NormalizedMessage {
             NormalizedMessage::Trade(t) => {
                 format!("{}-{}", base, t.trade_id)
             }
-            NormalizedMessage::Heartbeat(_) => base,
         }
     }
 }

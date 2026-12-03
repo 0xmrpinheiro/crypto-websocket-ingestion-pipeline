@@ -8,7 +8,6 @@ use sqlx::PgPool;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
 use tokio::time::interval;
 use tracing::{error, info, instrument, warn};
 
@@ -19,13 +18,12 @@ pub struct Processor {
     pool: PgPool,
     deduplicator: Arc<Deduplicator>,
     metrics: Arc<Metrics>,
-    semaphore: Arc<Semaphore>,
 }
 
 impl Processor {
     pub async fn new(config: ProcessorConfig, metrics: Metrics) -> anyhow::Result<Self> {
         let consumer: StreamConsumer = ClientConfig::new()
-            .set("bootstrap.servers", &config.kafka_brokers.join(","))
+            .set("bootstrap.servers", config.kafka_brokers.join(","))
             .set("group.id", "crypto-processor")
             .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
@@ -34,7 +32,7 @@ impl Processor {
         consumer.subscribe(&[&config.kafka_topic_order_books, &config.kafka_topic_trades])?;
 
         let dlq_producer: FutureProducer = ClientConfig::new()
-            .set("bootstrap.servers", &config.kafka_brokers.join(","))
+            .set("bootstrap.servers", config.kafka_brokers.join(","))
             .set("message.timeout.ms", "5000")
             .create()?;
 
@@ -47,7 +45,6 @@ impl Processor {
             pool,
             deduplicator: Arc::new(Deduplicator::default()),
             metrics: Arc::new(metrics),
-            semaphore: Arc::new(Semaphore::new(100)),
         })
     }
 
@@ -98,7 +95,6 @@ impl Processor {
                                             }
                                         }
                                     }
-                                    NormalizedMessage::Heartbeat(_) => {}
                                 }
                             }
                         }
