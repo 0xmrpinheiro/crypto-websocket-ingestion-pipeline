@@ -1,4 +1,5 @@
 use crate::config::ProcessorConfig;
+use crate::store;
 use crypto_shared::{Deduplicator, Metrics, NormalizedMessage, OrderBookUpdate, Trade};
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
@@ -36,7 +37,7 @@ impl Processor {
             .set("message.timeout.ms", "5000")
             .create()?;
 
-        let pool = PgPool::connect(&config.postgres_url).await?;
+        let pool = store::connect(&config.postgres_url).await?;
 
         Ok(Self {
             config,
@@ -148,7 +149,8 @@ impl Processor {
             sqlx::query(
                 r#"
                 INSERT INTO trades (stream_id, symbol, trade_id, price, quantity, quote_quantity, timestamp, is_buyer_maker)
-                VALUES ($1, $2, $3, $4, $5, trim_scale($4::text::numeric * $5::text::numeric)::text, $6, $7)
+                VALUES ($1, $2, $3, $4::text::numeric, $5::text::numeric, trim_scale($4::text::numeric * $5::text::numeric), $6, $7)
+                ON CONFLICT (symbol, trade_id) DO NOTHING
                 "#,
             )
             .bind(&trade.stream_id)
@@ -183,6 +185,7 @@ impl Processor {
                 r#"
                 INSERT INTO order_books (stream_id, symbol, timestamp, first_update_id, final_update_id, bids, asks)
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
+                ON CONFLICT (stream_id, final_update_id) DO NOTHING
                 "#,
             )
             .bind(&ob.stream_id)
