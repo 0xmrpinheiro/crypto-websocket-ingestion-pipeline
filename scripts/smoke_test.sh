@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the whole pipeline in its own Compose project and checks what reaches
 # PostgreSQL. SMOKE_STAGES selects stages; the default is all of them.
-set -euo pipefail
+set -Eeuo pipefail
 
 cd -- "$(dirname -- "$0")/.."
 export COMPOSE_PROJECT_NAME="${SMOKE_PROJECT:-crypto-pipeline-smoke-$$-${RANDOM}}"
@@ -26,6 +26,9 @@ fail() {
     echo "FAILED: $*" >&2
     exit 1
 }
+
+# Without this, a command that fails unexpectedly would end the test without a word.
+trap 'echo "FAILED: line $LINENO: $BASH_COMMAND" >&2' ERR
 
 sql() {
     docker compose exec -T postgres psql -U postgres -d crypto -Atc "$1"
@@ -55,6 +58,12 @@ group() {
 # The consumer that owns the trades topic. Fails when there is none.
 consumer_id() {
     group | awk '$2 == "crypto.trades" && $7 != "-" { print $7; found = 1 } END { exit !found }'
+}
+
+# Sets "owner" to the consumer that owns the trades topic.
+find_owner() {
+    wait_for 90 "processor has its partitions" consumer_id
+    owner=$(consumer_id) || fail "the processor lost its partitions again"
 }
 
 has_new_consumer() {
@@ -91,6 +100,10 @@ get() {
         printf 'GET $3 HTTP/1.0\r\n\r\n' >&3; cat <&3" | tr -d '\r'
 }
 
+health_is() {
+    get processor 9091 /health | grep -q "^HTTP/1.. $1 "
+}
+
 replay_is_stored() {
     [[ "$(sql "SELECT symbol, trade_id, price, quantity, quote_quantity FROM trades WHERE stream_id = 'btcusdt@trade' AND trade_id = 424242")" == 'BTCUSDT|424242|65000.00|0.001|65' ]] \
         && [[ "$(sql "SELECT symbol, first_update_id, final_update_id, bids->0->>'price', asks->0->>'quantity' FROM order_books WHERE stream_id = 'btcusdt@depth@100ms' AND final_update_id = 402")" == 'BTCUSDT|400|402|64999.00|0.021' ]]
@@ -109,10 +122,9 @@ stage_replay() {
 stage_restart() {
     echo "== A processor restart neither repeats nor loses events"
     wait_for 30 "offsets committed" lag_is_zero
-    local old
-    old=$(consumer_id)
+    find_owner
     docker compose restart processor
-    wait_for 90 "processor has its partitions back" has_new_consumer "$old"
+    wait_for 90 "processor has its partitions back" has_new_consumer "$owner"
     trade RESTART 1 10.00 | produce_trades
     wait_for 60 "new trade stored" row_count trades "symbol = 'RESTART'" 1
     replay_is_stored || fail "the restart changed the replayed rows"
@@ -129,14 +141,17 @@ stage_bad_rows() {
         trade BAD_ROWS 2 abc
         trade 'NUL\u0000' 3 10.00
         echo 'not json'
+        trade "$(printf 'LONG%.0s' {1..1000})" 5 10.00
+        trade BAD_ROWS 6 "$(printf 'PRICE%.0s' {1..120000})"
         trade BAD_ROWS 4 10.00
     } | produce_trades
     wait_for 60 "both good trades stored" row_count trades "symbol = 'BAD_ROWS'" 2
     wait_for 30 "offsets committed" lag_is_zero
     local dlq
     dlq=$(dlq_messages)
-    (( $(grep -c . <<< "$dlq") == 3 )) || fail "expected 3 DLQ messages, got: $dlq"
-    for text in '"price":"abc"' 'NUL\u0000' 'not json'; do
+    (( $(grep -c . <<< "$dlq") == 5 )) || fail "expected 5 DLQ messages, got: ${dlq:0:5000}"
+    for text in '"price":"abc"' 'NUL\u0000' 'not json' LONGLONG PRICEPRICE \
+        'error:price "abc" is not a plain decimal number' source:crypto.trades/0/; do
         grep -qF "$text" <<< "$dlq" || fail "not in the DLQ: $text"
     done
 }
@@ -148,7 +163,7 @@ insert_waits_for_lock() {
 stage_lost_connection() {
     echo "== A database connection lost in the middle of a batch loses nothing"
     wait_for 90 "processor has its partitions" consumer_id
-    sql "BEGIN; LOCK TABLE trades IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(300)" > /dev/null 2>&1 &
+    { sql "BEGIN; LOCK TABLE trades IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(300)" || true; } > /dev/null 2>&1 &
     local locker=$!
     wait_for 30 "table locked" row_count pg_locks "relation = 'trades'::regclass AND mode = 'AccessExclusiveLock' AND granted" 1
     { trade LOST 1 10.00; trade LOST 2 10.00; } | produce_trades
@@ -165,9 +180,11 @@ stage_outage() {
     wait_for 90 "processor has its partitions" consumer_id
     docker compose stop postgres
     trade OUTAGE 1 10.00 | produce_trades
+    wait_for 90 "/health reports it" health_is 503
     docker compose start postgres
     wait_for 120 "trade stored" row_count trades "symbol = 'OUTAGE'" 1
     wait_for 30 "offsets committed" lag_is_zero
+    health_is 200 || fail "/health must be ok again"
 }
 
 stage_settings() {
@@ -183,9 +200,8 @@ stage_settings() {
 
 stage_stop() {
     echo "== SIGTERM stops both programs cleanly and frees the partitions at once"
-    wait_for 90 "processor has its partitions" consumer_id
-    local old service code
-    old=$(consumer_id)
+    local service code
+    find_owner
     for service in processor collector; do
         docker compose stop -t 10 "$service"
         code=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq "$service")")
@@ -193,7 +209,7 @@ stage_stop() {
         echo "  $service exit code: $code"
     done
     docker compose start processor
-    wait_for 10 "processor has its partitions back" has_new_consumer "$old"
+    wait_for 10 "processor has its partitions back" has_new_consumer "$owner"
 }
 
 docker compose build collector
