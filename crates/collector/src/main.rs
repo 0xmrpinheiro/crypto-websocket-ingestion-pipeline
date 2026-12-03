@@ -1,5 +1,5 @@
 use axum::{response::IntoResponse, routing::get, Router};
-use crypto_collector::{Collector, CollectorConfig, ConnectionManager};
+use crypto_collector::{install_crypto_provider, Collector, CollectorConfig, ConnectionManager};
 use crypto_shared::Metrics;
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -19,6 +19,7 @@ async fn metrics_handler(metrics: axum::extract::State<Arc<Metrics>>) -> impl In
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    install_crypto_provider();
     let config = CollectorConfig::from_file("config/collector.toml")?;
     let metrics_port = config.metrics_port;
     tracing_subscriber::registry()
@@ -28,7 +29,7 @@ async fn main() -> anyhow::Result<()> {
 
     let metrics = Arc::new(Metrics::new().expect("Failed to create metrics"));
     let connection_manager = ConnectionManager::new(config.clone());
-    let collector = Arc::new(Collector::new(config, connection_manager, (*metrics).clone()));
+    let collector = Arc::new(Collector::new(config, connection_manager, (*metrics).clone())?);
 
     // Start the HTTP server for health and metrics
     let app = Router::new()

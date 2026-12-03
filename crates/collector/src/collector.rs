@@ -1,5 +1,6 @@
 use crate::config::CollectorConfig;
 use crate::connection::ConnectionManager;
+use crate::tls::client_config;
 use crypto_shared::{CircuitBreaker, Deduplicator, Metrics, NormalizedMessage, RateLimiterManager};
 use futures::{stream::StreamExt, SinkExt};
 use rdkafka::config::ClientConfig;
@@ -7,6 +8,7 @@ use rdkafka::producer::{FutureProducer, FutureRecord};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::protocol::Message;
+use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 use tracing::{error, info, instrument, warn};
 
 pub struct Collector {
@@ -17,6 +19,7 @@ pub struct Collector {
     circuit_breaker: Arc<CircuitBreaker>,
     rate_limiter: Arc<RateLimiterManager>,
     metrics: Arc<Metrics>,
+    tls: Arc<rustls::ClientConfig>,
 }
 
 impl Collector {
@@ -24,7 +27,7 @@ impl Collector {
         config: CollectorConfig,
         connection_manager: ConnectionManager,
         metrics: Metrics,
-    ) -> Self {
+    ) -> anyhow::Result<Self> {
         let kafka_producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", &config.kafka_brokers.join(","))
             .set("message.timeout.ms", "5000")
@@ -33,7 +36,9 @@ impl Collector {
             .create()
             .expect("Failed to create Kafka producer");
 
-        Self {
+        let tls = Arc::new(client_config(config.tls_ca_file.as_deref())?);
+
+        Ok(Self {
             config,
             connection_manager: Arc::new(connection_manager),
             kafka_producer,
@@ -41,7 +46,8 @@ impl Collector {
             circuit_breaker: Arc::new(CircuitBreaker::new(5, Duration::from_secs(30))),
             rate_limiter: Arc::new(RateLimiterManager::new()),
             metrics: Arc::new(metrics),
-        }
+            tls,
+        })
     }
 
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
@@ -74,7 +80,9 @@ impl Collector {
 
     #[instrument(skip(self))]
     async fn connect_and_run(&self, ws_url: &str) -> anyhow::Result<()> {
-        let (ws_stream, _) = tokio_tungstenite::connect_async(ws_url).await?;
+        let connector = Connector::Rustls(self.tls.clone());
+        let (ws_stream, _) =
+            connect_async_tls_with_config(ws_url, None, false, Some(connector)).await?;
         info!("WebSocket connection established");
 
         self.circuit_breaker.record_success();

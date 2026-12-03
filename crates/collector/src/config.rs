@@ -1,5 +1,6 @@
 use config::{Config, File, FileFormat};
 use serde::Deserialize;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CollectorConfig {
@@ -12,6 +13,9 @@ pub struct CollectorConfig {
     pub reconnect_max_delay_ms: u64,
     pub metrics_port: u16,
     pub log_level: String,
+    /// PEM file with extra certificates to trust for `wss://`. Optional.
+    #[serde(default)]
+    pub tls_ca_file: Option<PathBuf>,
 }
 
 impl Default for CollectorConfig {
@@ -26,6 +30,7 @@ impl Default for CollectorConfig {
             reconnect_max_delay_ms: 30000,
             metrics_port: 9090,
             log_level: "info".to_string(),
+            tls_ca_file: None,
         }
     }
 }
