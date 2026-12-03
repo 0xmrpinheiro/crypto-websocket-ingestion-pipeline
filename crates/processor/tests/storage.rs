@@ -2,12 +2,12 @@
 //!
 //! ```sh
 //! TEST_DATABASE_URL=postgresql://postgres:password@localhost:5432/postgres \
-//!     cargo test --locked -p crypto-processor --test storage -- --ignored
+//!     cargo test --locked -p crypto-processor -- --ignored
 //! ```
 
 mod common;
 
-use common::{order_book, text, trade, with_database};
+use common::{execute, order_book, text, trade, with_database};
 use crypto_processor::store;
 use sqlx::postgres::PgPool;
 use std::net::Ipv4Addr;
@@ -40,6 +40,10 @@ async fn upgrades_a_database_with_duplicate_rows() {
             SELECT 'btcusdt@depth@100ms', 'BTCUSDT', 1760000000123, 400, 402, '[]', '[]',
                    TIMESTAMPTZ '2026-01-01' + n * interval '1 day'
             FROM generate_series(1, 3) AS n;
+            -- Not a copy: only the first update id is the same.
+            INSERT INTO order_books (stream_id, symbol, timestamp, first_update_id,
+                                     final_update_id, bids, asks)
+            VALUES ('btcusdt@depth@100ms', 'BTCUSDT', 1760000000123, 400, 403, '[]', '[]');
             "#,
         )
         .execute(&old)
@@ -55,8 +59,12 @@ async fn upgrades_a_database_with_duplicate_rows() {
             text(&pool, trade).await,
             "1|2026-01-02|65000.00|65|numeric|2025-10-09 08:53:20.123"
         );
-        let books = "SELECT concat_ws('|', count(*), min(created_at::date)) FROM order_books";
+        let books = "SELECT concat_ws('|', count(*), min(created_at::date)) FROM order_books
+                     WHERE final_update_id = 402";
         assert_eq!(text(&pool, books).await, "1|2026-01-02");
+        let other = "SELECT concat_ws('|', count(*), min(event_time AT TIME ZONE 'UTC'))
+                     FROM order_books WHERE final_update_id = 403";
+        assert_eq!(text(&pool, other).await, "1|2025-10-09 08:53:20.123");
         let dlq = "SELECT coalesce(to_regclass('dead_letter_queue')::text, 'gone')";
         assert_eq!(text(&pool, dlq).await, "gone");
 
@@ -64,6 +72,94 @@ async fn upgrades_a_database_with_duplicate_rows() {
         store::connect(&url).await.unwrap();
         assert_eq!(text(&pool, books).await, "1|2026-01-02");
         pool.close().await;
+        old.close().await;
+    })
+    .await;
+}
+
+const OLD_TRADE: &str = "INSERT INTO trades (stream_id, symbol, trade_id, price, quantity,
+    quote_quantity, timestamp, is_buyer_maker, created_at)";
+
+/// Old values that cannot be converted are kept, unchanged, in their own table.
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn the_upgrade_sets_bad_rows_aside() {
+    with_database("storage_test_set_aside", |url| async move {
+        let old = PgPool::connect(&url).await.unwrap();
+        execute(&old, INIT).await;
+        let rows = format!(
+            "{OLD_TRADE} VALUES
+                -- The oldest copy of trade 1 is bad, so the next one must stay.
+                ('s', 'S', 1, '', '1', '1', 1, true, '2026-01-01'),
+                ('s', 'S', 1, '5.5', '2', '11', 1760000000000, true, '2026-01-02'),
+                ('s', 'S', 2, 'abc', '1', '1', 1, true, now()),
+                ('s', 'S', 3, '1,5', '1', '1', 1, true, now()),
+                ('s', 'S', 4, 'NaN', '1', 'NaN', 1, true, now()),
+                ('s', 'S', 5, '1', 'Infinity', '1', 1, true, now()),
+                ('s', 'S', 6, '1', '1', 'x', 1, true, now()),
+                ('s', 'S', 7, repeat('9', 140000), '1', '1', 1, true, now()),
+                ('s', 'S', 8, '1', '1', '1', 9223372036854775807, true, now()),
+                ('s', 'S', 9, '1', '1', '1', -9223372036854775808, true, now()),
+                ('s', 'S', 10, '1', '1', '1', 9224318015999000, true, now()),
+                ('s', 'S', 11, '1', '1', '1', -210866803200000, true, now()),
+                (repeat('s', 201), 'S', 12, '1', '1', '1', 1, true, now());
+            INSERT INTO order_books (stream_id, symbol, timestamp, first_update_id,
+                                     final_update_id, bids, asks)
+            SELECT CASE n WHEN 1 THEN long ELSE 's' END, 'S',
+                   CASE n WHEN 2 THEN 9223372036854775807 ELSE 1 END, n, n, '[]', '[]'
+            FROM generate_series(1, 3) AS n,
+                 (SELECT string_agg(md5(i::text), '') AS long
+                  FROM generate_series(1, 200) AS i) AS texts;"
+        );
+        execute(&old, &rows).await;
+
+        let pool = store::connect(&url).await.unwrap();
+
+        let kept = "SELECT string_agg(concat(trade_id, ':', price), ' ' ORDER BY trade_id)
+                    FROM trades";
+        assert_eq!(text(&pool, kept).await, "1:5.5 10:1 11:1");
+        let aside = "SELECT string_agg(concat(trade_id, ':', left(price, 9)), ' '
+                                       ORDER BY trade_id) FROM trades_set_aside";
+        assert_eq!(
+            text(&pool, aside).await,
+            "1: 2:abc 3:1,5 4:NaN 5:1 6:1 7:999999999 8:1 9:1 12:1"
+        );
+        let books = "SELECT concat_ws(' aside ',
+            (SELECT string_agg(final_update_id::text, ',') FROM order_books),
+            (SELECT string_agg(final_update_id::text, ',' ORDER BY final_update_id)
+             FROM order_books_set_aside))";
+        assert_eq!(text(&pool, books).await, "3 aside 1,2");
+        pool.close().await;
+        old.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn a_failed_upgrade_changes_nothing() {
+    with_database("storage_test_failed_upgrade", |url| async move {
+        let old = PgPool::connect(&url).await.unwrap();
+        execute(&old, INIT).await;
+        let rows = format!(
+            "{OLD_TRADE} SELECT 's', 'S', 1, '5.5', '2', '11', 1, true, now()
+             FROM generate_series(1, 3);
+             {OLD_TRADE} VALUES ('s', 'S', 2, 'abc', '1', '1', 1, true, now());
+             CREATE VIEW prices AS SELECT price FROM trades;"
+        );
+        execute(&old, &rows).await;
+
+        // The view does not allow the column to change its type.
+        assert!(store::connect(&url).await.is_err());
+        let state = "SELECT concat_ws('|', count(*), count(*) FILTER (WHERE price = 'abc'),
+                                      to_regclass('trades_set_aside')) FROM trades";
+        assert_eq!(text(&old, state).await, "4|1");
+
+        execute(&old, "DROP VIEW prices").await;
+        store::connect(&url).await.unwrap().close().await;
+        let state = "SELECT concat_ws('|', count(*), (SELECT count(*) FROM trades_set_aside))
+                     FROM trades";
+        assert_eq!(text(&old, state).await, "1|1");
         old.close().await;
     })
     .await;
