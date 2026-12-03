@@ -1,36 +1,59 @@
+use crate::batch::Batch;
 use crate::config::ProcessorConfig;
 use crate::store;
-use crypto_shared::{Deduplicator, Metrics, NormalizedMessage, OrderBookUpdate, Trade};
+use anyhow::Context;
+use crypto_shared::{Metrics, NormalizedMessage};
+use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{Consumer, StreamConsumer};
-use rdkafka::message::{BorrowedMessage, Message};
+use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, StreamConsumer};
+use rdkafka::error::KafkaResult;
+use rdkafka::message::{Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::{Offset, TopicPartitionList};
 use sqlx::PgPool;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::interval;
-use tracing::{error, info, instrument, warn};
+use tokio::time::{interval, Instant, MissedTickBehavior};
+use tracing::{error, info, warn};
+
+const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(30);
+/// Reading pauses when this many full batches wait for the database.
+const MAX_WAITING_BATCHES: usize = 10;
+
+/// Reports failed offset commits, which would otherwise be silent.
+struct GroupContext {
+    metrics: Metrics,
+}
+
+impl ClientContext for GroupContext {}
+
+impl ConsumerContext for GroupContext {
+    fn commit_callback(&self, result: KafkaResult<()>, _offsets: &TopicPartitionList) {
+        if let Err(e) = result {
+            warn!("Failed to commit Kafka offsets: {}", e);
+            self.metrics.increment_errors();
+        }
+    }
+}
 
 pub struct Processor {
     config: ProcessorConfig,
-    consumer: StreamConsumer,
+    consumer: StreamConsumer<GroupContext>,
     dlq_producer: FutureProducer,
     pool: PgPool,
-    deduplicator: Arc<Deduplicator>,
     metrics: Arc<Metrics>,
 }
 
 impl Processor {
     pub async fn new(config: ProcessorConfig, metrics: Metrics) -> anyhow::Result<Self> {
-        let consumer: StreamConsumer = ClientConfig::new()
+        let consumer: StreamConsumer<GroupContext> = ClientConfig::new()
             .set("bootstrap.servers", config.kafka_brokers.join(","))
             .set("group.id", "crypto-processor")
             .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
-            .create()?;
-
-        consumer.subscribe(&[&config.kafka_topic_order_books, &config.kafka_topic_trades])?;
+            .create_with_context(GroupContext { metrics: metrics.clone() })?;
 
         let dlq_producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", config.kafka_brokers.join(","))
@@ -38,170 +61,162 @@ impl Processor {
             .create()?;
 
         let pool = store::connect(&config.postgres_url).await?;
+        consumer.subscribe(&[&config.kafka_topic_order_books, &config.kafka_topic_trades])?;
 
-        Ok(Self {
-            config,
-            consumer,
-            dlq_producer,
-            pool,
-            deduplicator: Arc::new(Deduplicator::default()),
-            metrics: Arc::new(metrics),
-        })
+        Ok(Self { config, consumer, dlq_producer, pool, metrics: Arc::new(metrics) })
     }
 
-    pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+    pub async fn run(self) -> anyhow::Result<()> {
         info!("Processor started, consuming from topics");
 
-        let mut trade_buffer: VecDeque<Trade> = VecDeque::new();
-        let mut ob_buffer: VecDeque<OrderBookUpdate> = VecDeque::new();
-        let mut flush_ticker = interval(Duration::from_millis(100));
-        let batch_size = self.config.batch_size;
+        let batch_size = self.config.batch_size.max(1);
+        let max_waiting = batch_size.saturating_mul(MAX_WAITING_BATCHES);
+        let mut batch = Batch::default();
+        let mut paused = false;
+        let mut retry_delay = FIRST_RETRY;
+        let mut retry_at: Option<Instant> = None;
+        let mut flush_ticker = interval(FLUSH_INTERVAL);
+        flush_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         loop {
-            tokio::select! {
-                _ = flush_ticker.tick() => {
-                    if !trade_buffer.is_empty() {
-                        if let Err(e) = self.flush_trades(&mut trade_buffer).await {
-                            error!("Failed to flush trades: {}", e);
-                            self.metrics.increment_errors();
-                        }
-                    }
-                    if !ob_buffer.is_empty() {
-                        if let Err(e) = self.flush_order_books(&mut ob_buffer).await {
-                            error!("Failed to flush order books: {}", e);
-                            self.metrics.increment_errors();
-                        }
-                    }
-                }
-                msg_result = self.consumer.recv() => {
-                    match msg_result {
-                        Ok(msg) => {
-                            if let Some(normalized) = self.process_kafka_message(&msg).await {
-                                match normalized {
-                                    NormalizedMessage::OrderBook(ob) => {
-                                        ob_buffer.push_back(ob);
-                                        if ob_buffer.len() >= batch_size {
-                                            if let Err(e) = self.flush_order_books(&mut ob_buffer).await {
-                                                error!("Failed to flush order books: {}", e);
-                                                self.metrics.increment_errors();
-                                            }
-                                        }
-                                    }
-                                    NormalizedMessage::Trade(trade) => {
-                                        trade_buffer.push_back(trade);
-                                        if trade_buffer.len() >= batch_size {
-                                            if let Err(e) = self.flush_trades(&mut trade_buffer).await {
-                                                error!("Failed to flush trades: {}", e);
-                                                self.metrics.increment_errors();
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+            let ticked = tokio::select! {
+                _ = flush_ticker.tick() => true,
+                received = self.consumer.recv() => {
+                    match received {
+                        Ok(message) => self.receive(&mut batch, &message),
                         Err(e) => {
                             error!("Kafka consumer error: {}", e);
+                            self.metrics.increment_errors();
                         }
                     }
+                    // Keep polling while paused, or Kafka drops us from the group.
+                    // A rebalance undoes the pause, so it is repeated when needed.
+                    if batch.len() >= max_waiting {
+                        self.pause();
+                        paused = true;
+                    }
+                    false
+                }
+            };
+
+            let wanted = ticked && !batch.is_empty() || batch.len() >= batch_size;
+            if !wanted || retry_at.is_some_and(|at| Instant::now() < at) {
+                continue;
+            }
+
+            match self.flush(&batch, CommitMode::Async).await {
+                Ok(()) => {
+                    batch.clear();
+                    retry_at = None;
+                    retry_delay = FIRST_RETRY;
+                    if paused {
+                        self.resume();
+                        paused = false;
+                    }
+                }
+                Err(e) => {
+                    let waiting = batch.len();
+                    error!("Failed to flush {waiting} messages, retry in {retry_delay:?}: {e:#}");
+                    self.metrics.increment_errors();
+                    retry_at = Some(Instant::now() + retry_delay);
+                    retry_delay = (retry_delay * 2).min(MAX_RETRY);
                 }
             }
         }
     }
 
-    #[instrument(skip(self))]
-    async fn process_kafka_message(&self, msg: &BorrowedMessage<'_>) -> Option<NormalizedMessage> {
-        let payload_bytes = msg.payload()?;
-        let payload = std::str::from_utf8(payload_bytes).ok()?;
+    fn receive(&self, batch: &mut Batch, message: &impl Message) {
+        let decoded = batch.push(
+            message.topic(),
+            message.partition(),
+            message.offset(),
+            message.key().unwrap_or_default(),
+            message.payload().unwrap_or_default(),
+        );
+        if decoded {
+            self.metrics.increment_messages();
+        } else {
+            self.metrics.increment_errors();
+        }
+    }
 
-        match serde_json::from_str::<NormalizedMessage>(payload) {
-            Ok(parsed) => {
-                let id = parsed.id();
-                if self.deduplicator.seen(&id).await {
-                    return None;
+    /// Store the batch, send unusable messages to the DLQ topic, then commit the
+    /// offsets. The order matters: after a failure at any point the whole batch can
+    /// be sent through again, because rows that are already stored are skipped.
+    async fn flush(&self, batch: &Batch, mode: CommitMode) -> anyhow::Result<()> {
+        let mut messages: Vec<&NormalizedMessage> = Vec::with_capacity(batch.len());
+        let mut entry_of_message = Vec::with_capacity(batch.len());
+        let mut unusable: Vec<(usize, String)> = Vec::new();
+        for (index, entry) in batch.entries().iter().enumerate() {
+            match &entry.message {
+                Ok(message) => {
+                    messages.push(message);
+                    entry_of_message.push(index);
                 }
-                self.deduplicator.mark_seen(id).await;
-                self.metrics.increment_messages();
-                Some(parsed)
+                Err(reason) => unusable.push((index, reason.clone())),
             }
-            Err(e) => {
-                warn!("Failed to deserialize message: {}", e);
+        }
+
+        if !messages.is_empty() {
+            let written = store::write(&self.pool, &messages).await.context("PostgreSQL")?;
+            let (trades, books) = (written.trades, written.order_books);
+            let rejected = written.rejected.len();
+            let repeated = messages.len() as u64 - trades - books - rejected as u64;
+            info!("Flushed {trades} trades and {books} order books ({repeated} already stored)");
+            for (message, reason) in written.rejected {
                 self.metrics.increment_errors();
-                if let Some(payload_bytes) = msg.payload() {
-                    let dlq_record = FutureRecord::to(&self.config.kafka_topic_dlq)
-                        .payload(payload_bytes)
-                        .key(msg.key().unwrap_or_default());
-                    let _ = self.dlq_producer.send(dlq_record, Duration::from_secs(5)).await;
-                }
-                None
+                unusable.push((entry_of_message[message], reason));
             }
         }
-    }
 
-    #[instrument(skip(self, trades))]
-    async fn flush_trades(&self, trades: &mut VecDeque<Trade>) -> anyhow::Result<()> {
-        if trades.is_empty() {
-            return Ok(());
-        }
-
-        let mut tx = self.pool.begin().await?;
-
-        for trade in trades.drain(..) {
-            sqlx::query(
-                r#"
-                INSERT INTO trades (stream_id, symbol, trade_id, price, quantity, quote_quantity, timestamp, is_buyer_maker)
-                VALUES ($1, $2, $3, $4::text::numeric, $5::text::numeric, trim_scale($4::text::numeric * $5::text::numeric), $6, $7)
-                ON CONFLICT (symbol, trade_id) DO NOTHING
-                "#,
-            )
-            .bind(&trade.stream_id)
-            .bind(&trade.symbol)
-            .bind(trade.trade_id as i64)
-            .bind(&trade.price)
-            .bind(&trade.quantity)
-            .bind(trade.timestamp)
-            .bind(trade.is_buyer_maker)
-            .execute(&mut *tx)
-            .await?;
-        }
-
-        tx.commit().await?;
-        info!("Flushed {} trades", trades.len());
+        self.send_to_dlq(batch, &unusable).await.context("DLQ")?;
+        self.commit_offsets(batch, mode);
         Ok(())
     }
 
-    #[instrument(skip(self, order_books))]
-    async fn flush_order_books(
-        &self,
-        order_books: &mut VecDeque<OrderBookUpdate>,
-    ) -> anyhow::Result<()> {
-        if order_books.is_empty() {
-            return Ok(());
+    /// Returns only after Kafka has confirmed every message.
+    async fn send_to_dlq(&self, batch: &Batch, unusable: &[(usize, String)]) -> anyhow::Result<()> {
+        let mut deliveries = Vec::with_capacity(unusable.len());
+        for (index, reason) in unusable {
+            warn!("Sending a message to the DLQ: {}", reason);
+            let entry = &batch.entries()[*index];
+            let headers = OwnedHeaders::new().insert(Header { key: "error", value: Some(reason) });
+            let record = FutureRecord::to(&self.config.kafka_topic_dlq)
+                .key(&entry.key)
+                .payload(&entry.payload)
+                .headers(headers);
+            deliveries.push(self.dlq_producer.send_result(record).map_err(|(e, _)| e)?);
         }
-
-        let mut tx = self.pool.begin().await?;
-
-        for ob in order_books.drain(..) {
-            sqlx::query(
-                r#"
-                INSERT INTO order_books (stream_id, symbol, timestamp, first_update_id, final_update_id, bids, asks)
-                VALUES ($1, $2, $3, $4, $5, $6, $7)
-                ON CONFLICT (stream_id, final_update_id) DO NOTHING
-                "#,
-            )
-            .bind(&ob.stream_id)
-            .bind(&ob.symbol)
-            .bind(ob.timestamp)
-            .bind(ob.first_update_id as i64)
-            .bind(ob.final_update_id as i64)
-            .bind(sqlx::types::Json(&ob.bids))
-            .bind(sqlx::types::Json(&ob.asks))
-            .execute(&mut *tx)
-            .await?;
+        for delivery in deliveries {
+            delivery.await?.map_err(|(e, _)| e)?;
         }
-
-        tx.commit().await?;
-        info!("Flushed {} order books", order_books.len());
         Ok(())
+    }
+
+    /// A failed commit loses nothing: the messages are read again and skipped.
+    fn commit_offsets(&self, batch: &Batch, mode: CommitMode) {
+        let mut offsets = TopicPartitionList::new();
+        for (topic, partition, offset) in batch.next_offsets() {
+            let _ = offsets.add_partition_offset(topic, partition, Offset::Offset(offset));
+        }
+        if let Err(e) = self.consumer.commit(&offsets, mode) {
+            warn!("Failed to commit Kafka offsets: {}", e);
+            self.metrics.increment_errors();
+        }
+    }
+
+    fn pause(&self) {
+        let result = self.consumer.assignment().and_then(|all| self.consumer.pause(&all));
+        if let Err(e) = result {
+            warn!("Failed to pause reading: {}", e);
+        }
+    }
+
+    fn resume(&self) {
+        let result = self.consumer.assignment().and_then(|all| self.consumer.resume(&all));
+        if let Err(e) = result {
+            warn!("Failed to resume reading: {}", e);
+        }
     }
 
     pub fn metrics(&self) -> &Metrics {

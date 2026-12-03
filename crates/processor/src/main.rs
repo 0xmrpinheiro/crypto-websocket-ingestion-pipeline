@@ -27,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let metrics = Arc::new(Metrics::new().expect("Failed to create metrics"));
-    let processor = Arc::new(Processor::new(config, (*metrics).clone()).await?);
+    let processor = Processor::new(config, (*metrics).clone()).await?;
 
     // Start the HTTP server for health and metrics
     let app = Router::new()

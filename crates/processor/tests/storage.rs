@@ -6,6 +6,7 @@
 //! ```
 
 use crypto_processor::store;
+use crypto_shared::{NormalizedMessage, OrderBookUpdate, Trade};
 use sqlx::postgres::PgPool;
 use std::future::Future;
 
@@ -73,6 +74,102 @@ async fn upgrades_a_database_with_duplicate_rows() {
         assert_eq!(text(&pool, books).await, "1|2026-01-02");
         pool.close().await;
         old.close().await;
+    })
+    .await;
+}
+
+fn trade(symbol: &str, trade_id: u64) -> NormalizedMessage {
+    NormalizedMessage::Trade(Trade {
+        stream_id: "test@trade".to_string(),
+        symbol: symbol.to_string(),
+        trade_id,
+        price: "65000.00".to_string(),
+        quantity: "0.001".to_string(),
+        timestamp: 1760000000000,
+        is_buyer_maker: true,
+    })
+}
+
+fn order_book(final_update_id: u64) -> NormalizedMessage {
+    NormalizedMessage::OrderBook(OrderBookUpdate {
+        stream_id: "test@depth@100ms".to_string(),
+        symbol: "TEST".to_string(),
+        timestamp: 1760000000000,
+        first_update_id: 1,
+        final_update_id,
+        bids: Vec::new(),
+        asks: Vec::new(),
+    })
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn a_bad_row_does_not_affect_the_others() {
+    with_database("storage_test_bad_row", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        // PostgreSQL text cannot hold a NUL character (SQLSTATE 22021).
+        let messages = [trade("GOOD", 1), trade("NUL\0", 2), trade("GOOD", 3), order_book(9)];
+
+        let written = store::write(&pool, &messages.iter().collect::<Vec<_>>()).await.unwrap();
+
+        assert_eq!((written.trades, written.order_books), (2, 1));
+        assert_eq!(written.rejected.len(), 1);
+        assert_eq!(written.rejected[0].0, 1);
+        assert!(written.rejected[0].1.contains("invalid byte sequence"), "{written:?}");
+        let ids = "SELECT string_agg(trade_id::text, ',' ORDER BY trade_id) FROM trades";
+        assert_eq!(text(&pool, ids).await, "1,3");
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn writing_twice_stores_once() {
+    with_database("storage_test_twice", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        let messages = [trade("GOOD", 1), trade("GOOD", 1), order_book(9)];
+        let messages = messages.iter().collect::<Vec<_>>();
+
+        let first = store::write(&pool, &messages).await.unwrap();
+        assert_eq!((first.trades, first.order_books), (1, 1));
+        assert_eq!(store::write(&pool, &messages).await.unwrap(), store::Written::default());
+        pool.close().await;
+    })
+    .await;
+}
+
+/// A connection that dies in the middle of a batch is not the rows' fault.
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn a_lost_connection_is_an_error_that_can_be_retried() {
+    with_database("storage_test_lost", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        let other = PgPool::connect(&url).await.unwrap();
+        let mut lock = other.begin().await.unwrap();
+        sqlx::query("LOCK TABLE trades IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+
+        let writer = tokio::spawn({
+            let pool = pool.clone();
+            async move { store::write(&pool, &[&order_book(9), &trade("GOOD", 1)]).await }
+        });
+        let kill = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+                    WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO trades%'
+                      AND datname = current_database() AND pid <> pg_backend_pid()";
+        let mut killed = 0i64;
+        while killed == 0 && !writer.is_finished() {
+            killed = sqlx::query_scalar(kill).fetch_one(&other).await.unwrap();
+        }
+        assert!(writer.await.unwrap().is_err());
+        lock.rollback().await.unwrap();
+
+        let written = store::write(&pool, &[&order_book(9), &trade("GOOD", 1)]).await.unwrap();
+        assert_eq!((written.trades, written.order_books, written.rejected.len()), (1, 1, 0));
+        pool.close().await;
+        other.close().await;
     })
     .await;
 }

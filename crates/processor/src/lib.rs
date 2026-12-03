@@ -1,3 +1,4 @@
+mod batch;
 mod config;
 mod processor;
 pub mod store;
