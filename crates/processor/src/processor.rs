@@ -5,13 +5,14 @@ use anyhow::Context;
 use crypto_shared::{Metrics, NormalizedMessage};
 use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, StreamConsumer};
+use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{Offset, TopicPartitionList};
 use sqlx::PgPool;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
@@ -28,9 +29,11 @@ const MAX_WAITING_BATCHES: usize = 10;
 /// How much of a message that is too large for the DLQ is kept.
 const STUB_BYTES: usize = 1000;
 
-/// Reports failed offset commits, which would otherwise be silent.
+/// Reports failed offset commits, which would otherwise be silent, and notes when
+/// Kafka has given us partitions.
 struct GroupContext {
     metrics: Metrics,
+    newly_assigned: AtomicBool,
 }
 
 impl ClientContext for GroupContext {}
@@ -40,6 +43,12 @@ impl ConsumerContext for GroupContext {
         if let Err(e) = result {
             warn!("Failed to commit Kafka offsets: {}", e);
             self.metrics.increment_errors();
+        }
+    }
+
+    fn post_rebalance<'a>(&self, rebalance: &Rebalance<'a>) {
+        if matches!(rebalance, Rebalance::Assign(_)) {
+            self.newly_assigned.store(true, Ordering::Relaxed);
         }
     }
 }
@@ -59,7 +68,10 @@ impl Processor {
             .set("group.id", "crypto-processor")
             .set("auto.offset.reset", "earliest")
             .set("enable.auto.commit", "false")
-            .create_with_context(GroupContext { metrics: metrics.clone() })?;
+            .create_with_context(GroupContext {
+                metrics: metrics.clone(),
+                newly_assigned: AtomicBool::new(false),
+            })?;
 
         let dlq_producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", config.kafka_brokers.join(","))
@@ -102,7 +114,6 @@ impl Processor {
                         }
                     }
                     // Keep polling while paused, or Kafka drops us from the group.
-                    // A rebalance undoes the pause, so it is repeated when needed.
                     if batch.len() >= max_waiting {
                         self.pause();
                         paused = true;
@@ -110,6 +121,16 @@ impl Processor {
                     false
                 }
             };
+
+            // A partition that was taken away and given back still has its old pause
+            // mark, and a new one has none.
+            if self.consumer.context().newly_assigned.swap(false, Ordering::Relaxed) {
+                if paused {
+                    self.pause();
+                } else {
+                    self.resume();
+                }
+            }
 
             let wanted = ticked && !batch.is_empty() || batch.len() >= batch_size;
             if !wanted || retry_at.is_some_and(|at| Instant::now() < at) {
