@@ -186,6 +186,51 @@ async fn a_name_too_long_for_the_index_is_a_bad_row() {
     .await;
 }
 
+/// In the one-by-one path too, only bad rows are given up.
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn other_errors_next_to_a_bad_row_can_be_retried() {
+    with_database("storage_test_other_errors", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        let trigger = "CREATE FUNCTION disk_full() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION USING ERRCODE = '53100'; END $$;
+            CREATE TRIGGER full_disk BEFORE INSERT ON trades FOR EACH ROW
+                WHEN (NEW.symbol = 'FULL') EXECUTE FUNCTION disk_full();";
+        execute(&pool, trigger).await;
+        let messages = [trade("NUL\0", 1), trade("GOOD", 2), trade("FULL", 3)];
+        let messages = messages.iter().collect::<Vec<_>>();
+
+        assert!(store::write(&pool, &messages).await.is_err());
+        assert_eq!(text(&pool, "SELECT count(*)::text FROM trades").await, "0");
+
+        execute(&pool, "DROP TRIGGER full_disk ON trades").await;
+        let written = store::write(&pool, &messages).await.unwrap();
+        assert_eq!((written.trades, written.rejected.len()), (2, 1));
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn a_failed_commit_is_an_error() {
+    with_database("storage_test_commit", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        let trigger = "CREATE FUNCTION conflict() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION USING ERRCODE = '40001'; END $$;
+            CREATE CONSTRAINT TRIGGER at_commit AFTER INSERT ON trades
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION conflict();";
+        execute(&pool, trigger).await;
+
+        assert!(store::write(&pool, &[&trade("GOOD", 1)]).await.is_err());
+
+        execute(&pool, "DROP TRIGGER at_commit ON trades").await;
+        assert_eq!(store::write(&pool, &[&trade("GOOD", 1)]).await.unwrap().trades, 1);
+        pool.close().await;
+    })
+    .await;
+}
+
 /// A way to PostgreSQL that goes silent when `word` is sent while `armed` is set. Then
 /// neither side hears anything more from the other. Returns the URL to connect to.
 async fn silent_proxy(url: &str, word: &'static str, armed: Arc<AtomicBool>) -> String {

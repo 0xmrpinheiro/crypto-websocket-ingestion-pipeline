@@ -184,6 +184,30 @@ mod tests {
         assert_eq!(trade.quantity, "0.001");
     }
 
+    fn trade_event(id: u64, maker: bool) -> NormalizedMessage {
+        let json = format!(
+            r#"{{"stream":"s@trade","data":{{"e":"trade","E":200,"s":"S","t":{id},
+                "p":"1","q":"2","T":100,"m":{maker}}}}}"#
+        );
+        serde_json::from_str::<BinanceStreamEvent>(&json).unwrap().into()
+    }
+
+    #[test]
+    fn keeps_the_trade_time_and_the_maker_side() {
+        for maker in [true, false] {
+            let NormalizedMessage::Trade(trade) = trade_event(1, maker) else {
+                panic!("expected a trade");
+            };
+            assert_eq!((trade.timestamp, trade.is_buyer_maker), (100, maker));
+        }
+    }
+
+    #[test]
+    fn trades_at_the_same_time_have_different_ids() {
+        assert_eq!(trade_event(1, true).id(), trade_event(1, true).id());
+        assert_ne!(trade_event(1, true).id(), trade_event(2, true).id());
+    }
+
     #[test]
     fn parses_a_trade_without_the_unused_field_m() {
         let json = include_str!("../../../fixtures/binance-trade.json").replace(",\"M\":true", "");

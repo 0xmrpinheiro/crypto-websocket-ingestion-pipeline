@@ -18,6 +18,13 @@ pub fn install_crypto_provider() {
 /// TLS settings for `wss://`: the Mozilla roots, plus the certificates in
 /// `extra_ca` (a PEM file) when it is given.
 pub fn client_config(extra_ca: Option<&Path>) -> anyhow::Result<ClientConfig> {
+    Ok(ClientConfig::builder_with_provider(Arc::new(default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(trusted_roots(extra_ca)?)
+        .with_no_client_auth())
+}
+
+fn trusted_roots(extra_ca: Option<&Path>) -> anyhow::Result<RootCertStore> {
     let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
 
     if let Some(path) = extra_ca {
@@ -30,10 +37,7 @@ pub fn client_config(extra_ca: Option<&Path>) -> anyhow::Result<ClientConfig> {
         anyhow::ensure!(added > 0, "no certificate found in {}", path.display());
     }
 
-    Ok(ClientConfig::builder_with_provider(Arc::new(default_provider()))
-        .with_safe_default_protocol_versions()?
-        .with_root_certificates(roots)
-        .with_no_client_auth())
+    Ok(roots)
 }
 
 #[cfg(test)]
@@ -43,6 +47,18 @@ mod tests {
     #[test]
     fn builds_without_a_process_default_provider() {
         assert!(client_config(None).is_ok());
+    }
+
+    #[test]
+    fn extra_certificates_are_added_to_the_built_in_ones() {
+        let path = std::env::temp_dir().join(format!("extra-ca-{}.pem", std::process::id()));
+        let extra = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        std::fs::write(&path, extra.cert.pem()).unwrap();
+
+        let roots = trusted_roots(Some(&path)).unwrap();
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(roots.len(), webpki_roots::TLS_SERVER_ROOTS.len() + 1);
     }
 
     #[test]
