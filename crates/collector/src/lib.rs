@@ -1,6 +1,7 @@
 mod collector;
 mod config;
 mod connection;
+mod publisher;
 mod tls;
 
 pub use collector::Collector;

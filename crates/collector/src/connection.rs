@@ -15,7 +15,7 @@ impl ConnectionManager {
         let base = self.config.reconnect_base_delay_ms;
         let max = self.config.reconnect_max_delay_ms;
         let capped = attempts.min(32);
-        let delay = base * (1u64 << capped);
+        let delay = base.saturating_mul(1u64 << capped);
         std::time::Duration::from_millis(delay.min(max))
     }
 
@@ -25,5 +25,25 @@ impl ConnectionManager {
 
     pub fn get_reconnect_attempts(&self) -> u64 {
         self.reconnect_attempts.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_doubles_up_to_the_maximum_and_resets() {
+        let config = CollectorConfig::from_file("../../config/collector.toml").unwrap();
+        let manager = ConnectionManager::new(CollectorConfig {
+            reconnect_base_delay_ms: 1000,
+            reconnect_max_delay_ms: 5000,
+            ..config
+        });
+        let next = || manager.next_backoff().as_secs();
+        assert_eq!([next(), next(), next(), next(), next()], [1, 2, 4, 5, 5]);
+
+        manager.reset_backoff();
+        assert_eq!(manager.next_backoff().as_secs(), 1);
     }
 }

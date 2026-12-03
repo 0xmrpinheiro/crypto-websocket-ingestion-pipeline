@@ -11,11 +11,18 @@ pub struct CollectorConfig {
     pub symbols: Vec<String>,
     pub reconnect_base_delay_ms: u64,
     pub reconnect_max_delay_ms: u64,
+    /// A connection on which nothing arrives for this long is replaced.
+    #[serde(default = "default_stale_after_ms")]
+    pub stale_after_ms: u64,
     pub metrics_port: u16,
     pub log_level: String,
     /// PEM file with extra certificates to trust for `wss://`. Optional.
     #[serde(default)]
     pub tls_ca_file: Option<PathBuf>,
+}
+
+fn default_stale_after_ms() -> u64 {
+    60_000
 }
 
 impl CollectorConfig {

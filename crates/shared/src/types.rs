@@ -112,7 +112,6 @@ pub struct BinanceTrade {
     pub q: String,
     pub T: i64,
     pub m: bool,
-    pub M: bool,
 }
 
 impl From<BinanceOrderBook> for OrderBookUpdate {
@@ -183,6 +182,13 @@ mod tests {
         assert_eq!(trade.symbol, "BTCUSDT");
         assert_eq!(trade.trade_id, 424242);
         assert_eq!(trade.quantity, "0.001");
+    }
+
+    #[test]
+    fn parses_a_trade_without_the_unused_field_m() {
+        let json = include_str!("../../../fixtures/binance-trade.json").replace(",\"M\":true", "");
+        assert!(!json.contains("\"M\""));
+        assert!(serde_json::from_str::<BinanceStreamEvent>(&json).is_ok());
     }
 
     #[test]

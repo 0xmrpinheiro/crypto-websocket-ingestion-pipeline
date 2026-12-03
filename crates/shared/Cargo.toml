@@ -9,10 +9,8 @@ description = "Shared types and utilities for crypto ingestion pipeline"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-tracing = { workspace = true }
 moka = { workspace = true }
 tokio = { workspace = true }
-parking_lot = { workspace = true }
 prometheus = { workspace = true }
 axum = { workspace = true }
 
