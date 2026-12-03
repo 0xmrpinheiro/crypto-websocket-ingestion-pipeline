@@ -69,55 +69,63 @@ available from your location; CI runs only against the bundled replay.
 
 Prometheus-format metrics are served on `http://localhost:9090/metrics`
 (collector) and `http://localhost:9091/metrics` (processor). Docker Compose
-uses a single Kafka broker and local demo credentials. The processor's `/health`
-answers with status 503 when a message has been waiting for more than 60 seconds
-because it cannot be stored. This is a development
+uses a single Kafka broker and local demo credentials. This is a development
 stack, not a production deployment: it does not rebuild a full order book or
 support multiple exchanges.
+
+The processor's `/health` answers with status 503 when a message has waited more than
+60 seconds to be stored.
 
 The collector does not start with a delay of 0, a URL that is not `ws://` or
 `wss://`, or a symbol that is not a plain name.
 
 ## What can be lost
 
-- **Binance to Kafka is best effort.** Events sent while the collector is
-  disconnected or stopped are missed and not fetched later. An event that Kafka does
-  not accept within 30 seconds is dropped. While Kafka is down, up to 100,000 events
-  wait in memory; when that queue is full, reading from Binance slows down and each
-  event that still finds no room after 5 seconds is dropped. Every drop counts in
-  `errors_total`, and the log shows how many.
-- **Kafka to PostgreSQL: an event in Kafka is stored once, or goes to the DLQ if it
-  cannot be stored**, as long as Kafka still holds it. The processor marks messages
-  as read only after that. After a crash it may read some again; unique indexes skip
-  the copies. Two events count as the same when symbol and trade id, or stream and
-  final update id, are the same: the first one is kept.
-- **Messages that cannot be stored** (bad JSON, a price that is not a number, a name
-  of more than 200 bytes) go to the Kafka topic `crypto.dlq`. The `error` header says
-  why and `source` says where the message was: topic/partition/offset. A message that
-  is too large for that topic is cut to its first 1000 bytes; the whole one is at its
-  `source` for as long as Kafka keeps it. The same message can be in `crypto.dlq` more
-  than once, with the same `source`.
-- **While PostgreSQL or the DLQ is down** the processor keeps retrying and nothing is
-  marked as read. It stops reading after about ten batches.
+- **Between Binance and Kafka, events can be lost.**
+  - Events sent while the collector is stopped or disconnected are not fetched later.
+  - An event that Kafka does not accept within 30 seconds is dropped. Up to 100,000
+    events wait in memory. When that queue is full, each new event waits up to
+    5 seconds for room and is then dropped.
+  - Every dropped event counts in `errors_total`, and the log says how many there were.
+- **Between Kafka and PostgreSQL, no event is lost while Kafka still holds it.** Each
+  event is stored once, or goes to the topic `crypto.dlq` if it cannot be stored. Only
+  then is it marked as read. After a crash the processor may read some events again,
+  and the database skips the ones it already has. Two trades are the same when symbol
+  and trade id match; two order-book updates when stream and final update id match. The
+  first one is kept.
+- **While PostgreSQL or `crypto.dlq` is not available**, the processor keeps trying. It
+  stops reading from Kafka after about ten batches and goes on when it can.
 
-## Upgrading
+Messages go to `crypto.dlq` when they cannot be stored: for example bad JSON, a price
+that is not a number, or a name of more than 200 bytes.
 
-**Back up the database first**:
-`docker compose exec -T postgres pg_dump -U postgres crypto > backup.sql`
+- The `error` header says why. The `source` header says where the message came from:
+  topic/partition/offset.
+- A message that is too large for the topic is cut to its first 1000 bytes. The whole
+  message stays at its `source` for as long as Kafka keeps it.
+- The same message can appear more than once, with the same `source`.
 
-The processor updates the database schema when it starts. The first start on a
-database from an earlier version deletes duplicate rows and keeps the oldest copy,
-turns prices and quantities into numbers, and adds an `event_time` column.
+## Upgrading from an earlier version
 
-Old rows that do not fit are not deleted. They move unchanged to the tables
-`trades_set_aside` and `order_books_set_aside`, which are empty if all rows fit. These
-are rows with a price, quantity or quote quantity that is not a plain decimal number
-(for example empty, `1,5` or `NaN`) or is very long, a time that PostgreSQL cannot
-hold, or a name of more than 200 bytes.
+**Back up the database first.** The first start can fail, and it deletes duplicates:
 
-All of this happens in one transaction. If it fails, for example because of a full
-disk or a view of your own on these tables, the data stays as it was and the processor
-stops with the reason. Compose starts it again and again until that is fixed.
+```sh
+docker compose exec -T postgres pg_dump -U postgres crypto > backup.sql
+```
+
+The processor updates the database when it starts. From an earlier version it:
+
+- deletes duplicate rows and keeps the oldest copy;
+- turns prices and quantities into numbers, and adds an `event_time` column;
+- moves rows that do not fit, unchanged, to the tables `trades_set_aside` and
+  `order_books_set_aside`. Both are empty if all rows fit. A row does not fit if a
+  price or quantity is not a plain decimal number (for example empty, `1,5` or `NaN`)
+  or is very long, if PostgreSQL cannot hold its time, or if a name has more than 200
+  bytes.
+
+This is all or nothing. If it fails, for example because the disk is full or because
+you made a view on these tables, the data stays as it was. The processor then stops and
+logs the reason, and Compose starts it again and again until you fix that.
 
 ## Development
 
