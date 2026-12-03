@@ -5,29 +5,20 @@
 //!     cargo test --locked -p crypto-processor --test storage -- --ignored
 //! ```
 
+mod common;
+
+use common::{order_book, text, trade, with_database};
 use crypto_processor::store;
-use crypto_shared::{NormalizedMessage, OrderBookUpdate, Trade};
 use sqlx::postgres::PgPool;
-use std::future::Future;
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 const INIT: &str = include_str!("../../../migrations/20240101000000_init.sql");
-
-/// Run `test` with the URL of a new, empty database and drop it afterwards.
-async fn with_database<F: Future<Output = ()>>(name: &str, test: impl FnOnce(String) -> F) {
-    let admin_url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL");
-    let admin = PgPool::connect(&admin_url).await.unwrap();
-    let drop_database = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-    sqlx::query(&drop_database).execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
-
-    let (server, _) = admin_url.rsplit_once('/').unwrap();
-    test(format!("{server}/{name}")).await;
-    sqlx::query(&drop_database).execute(&admin).await.unwrap();
-}
-
-async fn text(pool: &PgPool, query: &str) -> String {
-    sqlx::query_scalar(query).fetch_one(pool).await.unwrap()
-}
 
 /// A database made by the old Compose set-up (the init script only), which holds
 /// the same trade and order book three times.
@@ -78,28 +69,98 @@ async fn upgrades_a_database_with_duplicate_rows() {
     .await;
 }
 
-fn trade(symbol: &str, trade_id: u64) -> NormalizedMessage {
-    NormalizedMessage::Trade(Trade {
-        stream_id: "test@trade".to_string(),
-        symbol: symbol.to_string(),
-        trade_id,
-        price: "65000.00".to_string(),
-        quantity: "0.001".to_string(),
-        timestamp: 1760000000000,
-        is_buyer_maker: true,
-    })
+/// A way to PostgreSQL that goes silent when `word` is sent while `armed` is set. Then
+/// neither side hears anything more from the other. Returns the URL to connect to.
+async fn silent_proxy(url: &str, word: &'static str, armed: Arc<AtomicBool>) -> String {
+    let (login, rest) = url.rsplit_once('@').unwrap();
+    let (server, database) = rest.split_once('/').unwrap();
+    let server = server.to_string();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let proxy = format!("{login}@{}/{database}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let (mut from_client, mut to_client) = client.into_split();
+            let server = TcpStream::connect(&server).await.unwrap();
+            let (mut from_server, mut to_server) = server.into_split();
+            let silent = Arc::new(AtomicBool::new(false));
+            let (armed, stop) = (armed.clone(), silent.clone());
+            tokio::spawn(async move {
+                let mut data = vec![0; 65536];
+                while let Ok(length @ 1..) = from_server.read(&mut data).await {
+                    if silent.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                    }
+                    if to_client.write_all(&data[..length]).await.is_err() {
+                        return;
+                    }
+                }
+                if silent.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(300)).await;
+                }
+            });
+            tokio::spawn(async move {
+                let mut data = vec![0; 65536];
+                while let Ok(length @ 1..) = from_client.read(&mut data).await {
+                    let sent = String::from_utf8_lossy(&data[..length]).into_owned();
+                    if sent.contains(word) && armed.load(Ordering::SeqCst) {
+                        stop.store(true, Ordering::SeqCst);
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                    }
+                    if to_server.write_all(&data[..length]).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    proxy
 }
 
-fn order_book(final_update_id: u64) -> NormalizedMessage {
-    NormalizedMessage::OrderBook(OrderBookUpdate {
-        stream_id: "test@depth@100ms".to_string(),
-        symbol: "TEST".to_string(),
-        timestamp: 1760000000000,
-        first_update_id: 1,
-        final_update_id,
-        bids: Vec::new(),
-        asks: Vec::new(),
+async fn recovers_from_a_silent_connection(database: &str, word: &'static str) {
+    with_database(database, |url| async move {
+        let armed = Arc::new(AtomicBool::new(false));
+        let pool = store::connect(&silent_proxy(&url, word, armed.clone()).await).await.unwrap();
+        let messages = [trade("GOOD", 1), order_book("test@depth", 9)];
+        let messages = messages.iter().collect::<Vec<_>>();
+
+        armed.store(true, Ordering::SeqCst);
+        let first = timeout(Duration::from_secs(45), store::write(&pool, &messages));
+        assert!(first.await.expect("write must give up").is_err());
+        assert_eq!(pool.size(), 0, "the dead connection must be closed");
+
+        armed.store(false, Ordering::SeqCst);
+        let again = timeout(Duration::from_secs(25), store::write(&pool, &messages));
+        let written = again.await.expect("the dead transaction must not block").unwrap();
+        assert_eq!((written.trades, written.order_books), (1, 1));
+        pool.close().await;
     })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn recovers_when_the_connection_goes_silent_at_begin() {
+    recovers_from_a_silent_connection("storage_test_silent_begin", "BEGIN").await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn recovers_when_the_connection_goes_silent_at_commit() {
+    recovers_from_a_silent_connection("storage_test_silent_commit", "COMMIT").await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn the_server_limits_statements_and_idle_transactions() {
+    with_database("storage_test_limits", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        for limit in ["statement_timeout", "idle_in_transaction_session_timeout"] {
+            assert_eq!(text(&pool, &format!("SHOW {limit}")).await, "20s", "{limit}");
+        }
+        pool.close().await;
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -108,7 +169,8 @@ async fn a_bad_row_does_not_affect_the_others() {
     with_database("storage_test_bad_row", |url| async move {
         let pool = store::connect(&url).await.unwrap();
         // PostgreSQL text cannot hold a NUL character (SQLSTATE 22021).
-        let messages = [trade("GOOD", 1), trade("NUL\0", 2), trade("GOOD", 3), order_book(9)];
+        let messages =
+            [trade("GOOD", 1), trade("NUL\0", 2), trade("GOOD", 3), order_book("test@depth", 9)];
 
         let written = store::write(&pool, &messages.iter().collect::<Vec<_>>()).await.unwrap();
 
@@ -128,7 +190,7 @@ async fn a_bad_row_does_not_affect_the_others() {
 async fn writing_twice_stores_once() {
     with_database("storage_test_twice", |url| async move {
         let pool = store::connect(&url).await.unwrap();
-        let messages = [trade("GOOD", 1), trade("GOOD", 1), order_book(9)];
+        let messages = [trade("GOOD", 1), trade("GOOD", 1), order_book("test@depth", 9)];
         let messages = messages.iter().collect::<Vec<_>>();
 
         let first = store::write(&pool, &messages).await.unwrap();
@@ -154,7 +216,7 @@ async fn a_lost_connection_is_an_error_that_can_be_retried() {
 
         let writer = tokio::spawn({
             let pool = pool.clone();
-            async move { store::write(&pool, &[&order_book(9), &trade("GOOD", 1)]).await }
+            async move { store::write(&pool, &[&order_book("test@depth", 9), &trade("GOOD", 1)]).await }
         });
         let kill = "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
                     WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO trades%'
@@ -166,7 +228,7 @@ async fn a_lost_connection_is_an_error_that_can_be_retried() {
         assert!(writer.await.unwrap().is_err());
         lock.rollback().await.unwrap();
 
-        let written = store::write(&pool, &[&order_book(9), &trade("GOOD", 1)]).await.unwrap();
+        let written = store::write(&pool, &[&order_book("test@depth", 9), &trade("GOOD", 1)]).await.unwrap();
         assert_eq!((written.trades, written.order_books, written.rejected.len()), (1, 1, 0));
         pool.close().await;
         other.close().await;

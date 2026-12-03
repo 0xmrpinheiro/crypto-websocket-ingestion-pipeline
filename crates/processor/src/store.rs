@@ -1,21 +1,35 @@
+use anyhow::Context;
 use crypto_shared::NormalizedMessage;
 use sqlx::migrate::Migrator;
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::{Connection, PgConnection};
 use std::future::Future;
 use std::time::Duration;
+use tokio::time::timeout;
 
 static MIGRATOR: Migrator = sqlx::migrate!("../../migrations");
 
-const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A statement without an answer for this long counts as failed and is retried.
 const STATEMENT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Shorter limits inside PostgreSQL, in milliseconds. They end the transaction of a
+/// connection that broke without PostgreSQL noticing, which would block every retry.
+const SERVER_LIMITS: [(&str, &str); 2] =
+    [("statement_timeout", "20000"), ("idle_in_transaction_session_timeout", "20000")];
 
 /// Connect to PostgreSQL and bring the schema up to date.
 pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
-    let pool = PgPoolOptions::new().acquire_timeout(ACQUIRE_TIMEOUT).connect(url).await?;
-    MIGRATOR.run(&pool).await?;
-    Ok(pool)
+    let options: PgConnectOptions = url.parse()?;
+
+    // Without SERVER_LIMITS: a migration of a big table takes long.
+    let connect = PgConnection::connect_with(&options);
+    let mut connection =
+        timeout(CONNECT_TIMEOUT, connect).await.context("connecting to PostgreSQL")??;
+    MIGRATOR.run(&mut connection).await?;
+    connection.close().await?;
+
+    let pool = PgPoolOptions::new().acquire_timeout(CONNECT_TIMEOUT);
+    Ok(pool.connect_with(options.options(SERVER_LIMITS)).await?)
 }
 
 /// What [`write`] did. Messages that were already stored count nowhere.
@@ -40,15 +54,24 @@ impl Written {
 ///
 /// After an error the same call can be repeated: rows already stored are skipped.
 pub async fn write(pool: &PgPool, messages: &[&NormalizedMessage]) -> sqlx::Result<Written> {
-    match write_together(pool, messages).await {
-        Err(error) if is_bad_row(&error) => write_one_by_one(pool, messages).await,
+    let mut connection = pool.acquire().await?;
+    let result = match write_together(&mut connection, messages).await {
+        Err(error) if is_bad_row(&error) => write_one_by_one(&mut connection, messages).await,
         result => result,
+    };
+    if result.is_err() {
+        // It may be dead with an open transaction, so close it instead of using it again.
+        drop(connection.detach());
     }
+    result
 }
 
-async fn write_together(pool: &PgPool, messages: &[&NormalizedMessage]) -> sqlx::Result<Written> {
+async fn write_together(
+    connection: &mut PgConnection,
+    messages: &[&NormalizedMessage],
+) -> sqlx::Result<Written> {
     let mut written = Written::default();
-    let mut tx = pool.begin().await?;
+    let mut tx = in_time(connection.begin()).await?;
     for message in messages {
         written.add(message, insert(&mut tx, message).await?);
     }
@@ -57,9 +80,12 @@ async fn write_together(pool: &PgPool, messages: &[&NormalizedMessage]) -> sqlx:
 }
 
 /// A failed statement cancels its whole transaction, so each row gets a savepoint.
-async fn write_one_by_one(pool: &PgPool, messages: &[&NormalizedMessage]) -> sqlx::Result<Written> {
+async fn write_one_by_one(
+    connection: &mut PgConnection,
+    messages: &[&NormalizedMessage],
+) -> sqlx::Result<Written> {
     let mut written = Written::default();
-    let mut tx = pool.begin().await?;
+    let mut tx = in_time(connection.begin()).await?;
     for (index, message) in messages.iter().enumerate() {
         let mut savepoint = in_time(tx.begin()).await?;
         match insert(&mut savepoint, message).await {
@@ -79,7 +105,7 @@ async fn write_one_by_one(pool: &PgPool, messages: &[&NormalizedMessage]) -> sql
 }
 
 async fn in_time<T>(work: impl Future<Output = sqlx::Result<T>>) -> sqlx::Result<T> {
-    match tokio::time::timeout(STATEMENT_TIMEOUT, work).await {
+    match timeout(STATEMENT_TIMEOUT, work).await {
         Ok(result) => result,
         Err(_) => Err(sqlx::Error::Io(std::io::ErrorKind::TimedOut.into())),
     }
