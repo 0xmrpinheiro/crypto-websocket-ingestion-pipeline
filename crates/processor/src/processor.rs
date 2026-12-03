@@ -1,4 +1,4 @@
-use crate::batch::Batch;
+use crate::batch::{shorten, Batch, Entry};
 use crate::config::ProcessorConfig;
 use crate::store;
 use anyhow::Context;
@@ -6,7 +6,7 @@ use crypto_shared::{Metrics, NormalizedMessage};
 use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, StreamConsumer};
-use rdkafka::error::KafkaResult;
+use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{Offset, TopicPartitionList};
@@ -24,6 +24,9 @@ const MAX_RETRY: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 /// Reading pauses when this many full batches wait for the database.
 const MAX_WAITING_BATCHES: usize = 10;
+
+/// How much of a message that is too large for the DLQ is kept.
+const STUB_BYTES: usize = 1000;
 
 /// Reports failed offset commits, which would otherwise be silent.
 struct GroupContext {
@@ -61,6 +64,8 @@ impl Processor {
         let dlq_producer: FutureProducer = ClientConfig::new()
             .set("bootstrap.servers", config.kafka_brokers.join(","))
             .set("message.timeout.ms", "5000")
+            // One per request, so that a message that is too large fails alone.
+            .set("batch.num.messages", "1")
             .create()?;
 
         let pool = store::connect(&config.postgres_url).await?;
@@ -213,7 +218,7 @@ impl Processor {
             info!("Flushed {trades} trades and {books} order books ({repeated} already stored)");
             for (message, reason) in written.rejected {
                 self.metrics.increment_errors();
-                unusable.push((entry_of_message[message], reason));
+                unusable.push((entry_of_message[message], shorten(&reason)));
             }
         }
 
@@ -224,19 +229,47 @@ impl Processor {
     async fn send_to_dlq(&self, batch: &Batch, unusable: &[(usize, String)]) -> anyhow::Result<()> {
         let mut deliveries = Vec::with_capacity(unusable.len());
         for (index, reason) in unusable {
-            warn!("Sending a message to the DLQ: {}", reason);
             let entry = &batch.entries()[*index];
-            let headers = OwnedHeaders::new().insert(Header { key: "error", value: Some(reason) });
-            let record = FutureRecord::to(&self.config.kafka_topic_dlq)
-                .key(&entry.key)
-                .payload(&entry.payload)
-                .headers(headers);
-            deliveries.push(self.dlq_producer.send_result(record).map_err(|(e, _)| e)?);
+            warn!("Sending {} to the DLQ: {}", entry.source, reason);
+            let delivery = self.deliver_to_dlq(entry, &entry.key, &entry.payload, reason);
+            deliveries.push((entry, reason, delivery));
         }
-        for delivery in deliveries {
-            delivery.await?.map_err(|(e, _)| e)?;
+        for (entry, reason, delivery) in deliveries {
+            match delivery.await {
+                Err(e) if is_too_large(&e) => {
+                    let size = entry.payload.len();
+                    warn!("{} is too large for the DLQ, sending its start", entry.source);
+                    let reason = format!("start of a message of {size} bytes: {reason}");
+                    let start = &entry.payload[..size.min(STUB_BYTES)];
+                    self.deliver_to_dlq(entry, b"", start, &reason).await?;
+                }
+                result => result?,
+            }
         }
         Ok(())
+    }
+
+    fn deliver_to_dlq(
+        &self,
+        entry: &Entry,
+        key: &[u8],
+        payload: &[u8],
+        reason: &str,
+    ) -> impl Future<Output = KafkaResult<()>> {
+        let headers = OwnedHeaders::new()
+            .insert(Header { key: "error", value: Some(reason) })
+            .insert(Header { key: "source", value: Some(&entry.source) });
+        let record = FutureRecord::to(&self.config.kafka_topic_dlq)
+            .key(key)
+            .payload(payload)
+            .headers(headers);
+        let sent = self.dlq_producer.send_result(record).map_err(|(error, _)| error);
+        async move {
+            match sent?.await {
+                Ok(result) => result.map(|_| ()).map_err(|(error, _)| error),
+                Err(_) => Err(KafkaError::Canceled),
+            }
+        }
     }
 
     /// A failed commit loses nothing: the messages are read again and skipped.
@@ -268,4 +301,8 @@ impl Processor {
     pub fn metrics(&self) -> &Metrics {
         &self.metrics
     }
+}
+
+fn is_too_large(error: &KafkaError) -> bool {
+    error.rdkafka_error_code() == Some(RDKafkaErrorCode::MessageSizeTooLarge)
 }

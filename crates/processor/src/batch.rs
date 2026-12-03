@@ -1,8 +1,15 @@
 use crypto_shared::{NormalizedMessage, OrderLevel};
 use std::collections::HashMap;
 
+/// Longest symbol or stream name. PostgreSQL cannot index very long texts.
+const MAX_NAME_BYTES: usize = 200;
+/// Longest reason for the log and the DLQ. It can quote a bad value of any size.
+const MAX_REASON_BYTES: usize = 1000;
+
 /// One Kafka message. `message` holds the reason when it cannot be used.
 pub struct Entry {
+    /// Where it was read: topic/partition/offset.
+    pub source: String,
     pub key: Vec<u8>,
     pub payload: Vec<u8>,
     pub message: Result<NormalizedMessage, String>,
@@ -28,9 +35,10 @@ impl Batch {
         let last = self.last_offsets.entry((topic.to_string(), partition)).or_insert(offset);
         *last = offset.max(*last);
 
-        let message = decode(payload);
+        let source = format!("{topic}/{partition}/{offset}");
+        let message = decode(payload).map_err(|reason| shorten(&reason));
         let decoded = message.is_ok();
-        self.entries.push(Entry { key: key.to_vec(), payload: payload.to_vec(), message });
+        self.entries.push(Entry { source, key: key.to_vec(), payload: payload.to_vec(), message });
         decoded
     }
 
@@ -59,6 +67,10 @@ impl Batch {
     }
 }
 
+pub fn shorten(reason: &str) -> String {
+    reason[..reason.floor_char_boundary(MAX_REASON_BYTES)].to_string()
+}
+
 fn decode(payload: &[u8]) -> Result<NormalizedMessage, String> {
     let message =
         serde_json::from_slice(payload).map_err(|error| format!("cannot decode: {error}"))?;
@@ -70,11 +82,15 @@ fn decode(payload: &[u8]) -> Result<NormalizedMessage, String> {
 fn validate(message: &NormalizedMessage) -> Result<(), String> {
     match message {
         NormalizedMessage::Trade(trade) => {
+            check_name("stream_id", &trade.stream_id)?;
+            check_name("symbol", &trade.symbol)?;
             check_id("trade_id", trade.trade_id)?;
             check_decimal("price", &trade.price)?;
             check_decimal("quantity", &trade.quantity)
         }
         NormalizedMessage::OrderBook(book) => {
+            check_name("stream_id", &book.stream_id)?;
+            check_name("symbol", &book.symbol)?;
             check_id("first_update_id", book.first_update_id)?;
             check_id("final_update_id", book.final_update_id)?;
             book.bids.iter().chain(&book.asks).try_for_each(|OrderLevel { price, quantity }| {
@@ -82,6 +98,14 @@ fn validate(message: &NormalizedMessage) -> Result<(), String> {
                 check_decimal("level quantity", quantity)
             })
         }
+    }
+}
+
+fn check_name(name: &str, value: &str) -> Result<(), String> {
+    if value.len() <= MAX_NAME_BYTES {
+        Ok(())
+    } else {
+        Err(format!("{name} has {} bytes, more than {MAX_NAME_BYTES}", value.len()))
     }
 }
 
@@ -144,6 +168,60 @@ mod tests {
         assert_eq!(reason(2), "trade_id 18446744073709551615 is too large");
         assert!(reason(3).starts_with("cannot decode"));
         assert_eq!(batch.entries()[1].payload, trade("abc", 2));
+    }
+
+    #[test]
+    fn names_the_source_and_shortens_the_reason() {
+        let mut batch = Batch::default();
+        batch.push("trades", 3, 42, b"k", &trade(&"é".repeat(300_000), 1));
+        let entry = &batch.entries()[0];
+        assert_eq!(entry.source, "trades/3/42");
+        let reason = entry.message.as_ref().unwrap_err();
+        assert!(reason.starts_with("price \"éé") && reason.len() <= 1000, "{}", reason.len());
+    }
+
+    #[test]
+    fn checks_every_field_of_a_trade() {
+        let good = String::from_utf8(trade("1.0", 1)).unwrap();
+        assert!(decode(good.as_bytes()).is_ok());
+        let long = "x".repeat(201);
+        for (field, value) in
+            [("quantity", "abc"), ("symbol", long.as_str()), ("stream_id", long.as_str())]
+        {
+            let mut json: serde_json::Value = serde_json::from_str(&good).unwrap();
+            json["Trade"][field] = value.into();
+            let reason = decode(json.to_string().as_bytes()).unwrap_err();
+            assert!(reason.starts_with(field), "{reason}");
+        }
+    }
+
+    #[test]
+    fn checks_every_field_of_an_order_book() {
+        type Change = fn(&mut serde_json::Value);
+        let book = |change: Change| {
+            let mut json = serde_json::json!({
+                "stream_id": "s", "symbol": "S", "timestamp": 1, "first_update_id": 1,
+                "final_update_id": 2, "bids": [{"price": "1", "quantity": "2"}],
+                "asks": [{"price": "3", "quantity": "4"}],
+            });
+            change(&mut json);
+            decode(serde_json::json!({ "OrderBook": json }).to_string().as_bytes())
+        };
+        assert!(book(|_| {}).is_ok());
+        let cases: [(Change, &str); 8] = [
+            (|b| b["first_update_id"] = u64::MAX.into(), "first_update_id"),
+            (|b| b["final_update_id"] = u64::MAX.into(), "final_update_id"),
+            (|b| b["bids"][0]["price"] = "NaN".into(), "level price"),
+            (|b| b["bids"][0]["quantity"] = "".into(), "level quantity"),
+            (|b| b["asks"][0]["price"] = "-1".into(), "level price"),
+            (|b| b["asks"][0]["quantity"] = "1e5".into(), "level quantity"),
+            (|b| b["symbol"] = "x".repeat(201).into(), "symbol"),
+            (|b| b["stream_id"] = "x".repeat(201).into(), "stream_id"),
+        ];
+        for (change, start) in cases {
+            let reason = book(change).unwrap_err();
+            assert!(reason.starts_with(start), "{start}: {reason}");
+        }
     }
 
     #[test]

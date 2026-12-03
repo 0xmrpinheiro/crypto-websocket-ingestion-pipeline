@@ -154,9 +154,10 @@ fn is_bad_row(error: &sqlx::Error) -> bool {
     }
 }
 
-/// SQLSTATE class 22 is "data exception", class 23 "integrity constraint violation".
+/// SQLSTATE class 22 is "data exception", class 23 "integrity constraint violation",
+/// class 54 "program limit exceeded" (for example a text too long for an index).
 fn is_bad_row_code(code: &str) -> bool {
-    code.starts_with("22") || code.starts_with("23")
+    ["22", "23", "54"].iter().any(|class| code.starts_with(class))
 }
 
 #[cfg(test)]
@@ -173,7 +174,7 @@ mod tests {
 
     #[test]
     fn only_data_errors_blame_the_row() {
-        for code in ["22P02", "22003", "22021", "22P05", "23502", "23514"] {
+        for code in ["22P02", "22003", "22021", "22P05", "23502", "23514", "54000"] {
             assert!(is_bad_row_code(code), "{code}");
         }
         for code in ["08006", "25P02", "40001", "40P01", "42P01", "53100", "53300", "57014"] {

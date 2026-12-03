@@ -165,6 +165,27 @@ async fn a_failed_upgrade_changes_nothing() {
     .await;
 }
 
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn a_name_too_long_for_the_index_is_a_bad_row() {
+    with_database("storage_test_long_name", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        // PostgreSQL compresses text that repeats, so this does not.
+        let long: String =
+            text(&pool, "SELECT string_agg(md5(n::text), '') FROM generate_series(1, 300) AS n")
+                .await;
+        let messages = [trade(&long, 1), trade("GOOD", 1), order_book(&long, 1)];
+
+        let written = store::write(&pool, &messages.iter().collect::<Vec<_>>()).await.unwrap();
+
+        assert_eq!((written.trades, written.order_books), (1, 0));
+        let rejected: Vec<_> = written.rejected.iter().map(|(index, _)| *index).collect();
+        assert_eq!(rejected, [0, 2]);
+        pool.close().await;
+    })
+    .await;
+}
+
 /// A way to PostgreSQL that goes silent when `word` is sent while `armed` is set. Then
 /// neither side hears anything more from the other. Returns the URL to connect to.
 async fn silent_proxy(url: &str, word: &'static str, armed: Arc<AtomicBool>) -> String {
