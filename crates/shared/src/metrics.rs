@@ -1,14 +1,14 @@
-use prometheus::{Histogram, HistogramOpts, IntCounter, Registry};
+use prometheus::{IntCounter, Registry};
 
 /// Prometheus metrics for the crypto ingestion pipeline.
 ///
-/// Tracks message throughput, errors, reconnects, and processing latency.
+/// Tracks message throughput, errors, and reconnects.
 #[derive(Clone)]
 pub struct Metrics {
     pub messages_processed: IntCounter,
     pub errors: IntCounter,
     pub reconnects: IntCounter,
-    pub message_latency: Histogram,
+    registry: Registry,
 }
 
 impl Metrics {
@@ -17,21 +17,17 @@ impl Metrics {
             IntCounter::new("messages_processed_total", "Total messages processed")?;
         let errors = IntCounter::new("errors_total", "Total errors")?;
         let reconnects = IntCounter::new("reconnect_count", "Reconnect attempts")?;
-        let message_latency = Histogram::with_opts(HistogramOpts::new(
-            "message_latency_seconds",
-            "Message processing latency",
-        ))?;
 
-        Ok(Self { messages_processed, errors, reconnects, message_latency })
+        let registry = Registry::new();
+        registry.register(Box::new(messages_processed.clone()))?;
+        registry.register(Box::new(errors.clone()))?;
+        registry.register(Box::new(reconnects.clone()))?;
+
+        Ok(Self { messages_processed, errors, reconnects, registry })
     }
 
-    pub fn registry(&self) -> Registry {
-        let registry = Registry::new();
-        let _ = registry.register(Box::new(self.messages_processed.clone()));
-        let _ = registry.register(Box::new(self.errors.clone()));
-        let _ = registry.register(Box::new(self.reconnects.clone()));
-        let _ = registry.register(Box::new(self.message_latency.clone()));
-        registry
+    pub fn registry(&self) -> &Registry {
+        &self.registry
     }
 }
 
@@ -52,16 +48,5 @@ impl Metrics {
 
     pub fn increment_reconnects(&self) {
         self.reconnects.inc();
-    }
-
-    pub async fn record_latency<F, Fut>(&self, f: F) -> Result<(), prometheus::Error>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future,
-    {
-        let start = std::time::Instant::now();
-        f().await;
-        self.message_latency.observe(start.elapsed().as_secs_f64());
-        Ok(())
     }
 }

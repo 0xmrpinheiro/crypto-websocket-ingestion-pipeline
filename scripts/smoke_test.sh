@@ -99,6 +99,11 @@ replay_is_stored() {
 stage_replay() {
     echo "== Replayed events reach PostgreSQL exactly once"
     wait_for 120 "both rows stored" replay_is_stored
+    for service in "collector 9090" "processor 9091"; do
+        # shellcheck disable=SC2086 # two arguments
+        get $service /metrics | grep -qix 'content-type: text/plain; version=0.0.4' \
+            || fail "$service: /metrics has no Content-Type"
+    done
 }
 
 stage_restart() {

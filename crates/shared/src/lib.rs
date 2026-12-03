@@ -5,12 +5,14 @@
 
 mod circuit_breaker;
 mod dedup;
+mod http;
 mod metrics;
 mod shutdown;
 mod types;
 
 pub use circuit_breaker::{CircuitBreaker, CircuitState};
 pub use dedup::Deduplicator;
+pub use http::router;
 pub use metrics::Metrics;
 pub use shutdown::shutdown_signal;
 pub use types::{

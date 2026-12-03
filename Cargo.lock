@@ -408,7 +408,6 @@ dependencies = [
  "config",
  "crypto-shared",
  "futures",
- "prometheus",
  "rcgen",
  "rdkafka",
  "rustls 0.23.46",
@@ -440,7 +439,6 @@ dependencies = [
  "axum",
  "config",
  "crypto-shared",
- "prometheus",
  "rdkafka",
  "serde",
  "serde_json",
@@ -454,6 +452,7 @@ dependencies = [
 name = "crypto-shared"
 version = "0.1.0"
 dependencies = [
+ "axum",
  "moka",
  "parking_lot",
  "prometheus",
