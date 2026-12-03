@@ -41,4 +41,34 @@ impl CollectorConfig {
 
         config.try_deserialize()
     }
+
+    /// Zero would mean reconnecting without a pause, or never connecting.
+    pub fn check(&self) -> anyhow::Result<()> {
+        for (name, value) in [
+            ("reconnect_base_delay_ms", self.reconnect_base_delay_ms),
+            ("reconnect_max_delay_ms", self.reconnect_max_delay_ms),
+            ("stale_after_ms", self.stale_after_ms),
+        ] {
+            anyhow::ensure!(value > 0, "{name} must be greater than 0");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_delays() {
+        let good = CollectorConfig::from_file("../../config/collector.toml").unwrap();
+        assert!(good.check().is_ok());
+        for bad in [
+            CollectorConfig { reconnect_base_delay_ms: 0, ..good.clone() },
+            CollectorConfig { reconnect_max_delay_ms: 0, ..good.clone() },
+            CollectorConfig { stale_after_ms: 0, ..good.clone() },
+        ] {
+            assert!(bad.check().unwrap_err().to_string().ends_with("must be greater than 0"));
+        }
+    }
 }

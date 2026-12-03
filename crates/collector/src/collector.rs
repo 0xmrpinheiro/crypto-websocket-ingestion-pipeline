@@ -14,6 +14,8 @@ use tracing::{debug, error, info, instrument, warn};
 
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
+/// After a connection that worked for this long, the next delay is short again.
+const STABLE_AFTER: Duration = Duration::from_secs(30);
 
 pub struct Collector {
     config: CollectorConfig,
@@ -21,6 +23,7 @@ pub struct Collector {
     publisher: Publisher,
     metrics: Metrics,
     tls: Arc<rustls::ClientConfig>,
+    ws_url: String,
 }
 
 impl Collector {
@@ -29,18 +32,19 @@ impl Collector {
         connection_manager: ConnectionManager,
         metrics: Metrics,
     ) -> anyhow::Result<Self> {
+        config.check()?;
+        let ws_url = combined_stream_url(&config.binance_base_url, &config.symbols)?;
         let publisher = Publisher::new(&config.kafka_brokers.join(","), metrics.clone())?;
         let tls = Arc::new(client_config(config.tls_ca_file.as_deref())?);
 
-        Ok(Self { config, connection_manager, publisher, metrics, tls })
+        Ok(Self { config, connection_manager, publisher, metrics, tls, ws_url })
     }
 
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
-        let ws_url = combined_stream_url(&self.config.binance_base_url, &self.config.symbols)?;
-        info!("Connecting to Binance WebSocket: {}", ws_url);
+        info!("Connecting to Binance WebSocket: {}", self.ws_url);
 
         loop {
-            match self.connect_and_run(&ws_url).await {
+            match self.connect_and_run().await {
                 Ok(()) => info!("Connection closed by the server"),
                 Err(e) => {
                     error!("Connection error: {:#}", e);
@@ -57,28 +61,31 @@ impl Collector {
     /// Returns when the connection ends. A connection on which nothing arrives
     /// counts as dead: Binance sends a ping every 20 seconds.
     #[instrument(skip_all)]
-    async fn connect_and_run(&self, ws_url: &str) -> anyhow::Result<()> {
+    async fn connect_and_run(&self) -> anyhow::Result<()> {
         let stale_after = Duration::from_millis(self.config.stale_after_ms);
         let connector = Connector::Rustls(self.tls.clone());
-        let connect = connect_async_tls_with_config(ws_url, None, false, Some(connector));
+        let connect = connect_async_tls_with_config(&self.ws_url, None, false, Some(connector));
         let (ws_stream, _) = timeout(stale_after, connect).await.context("connecting")??;
         info!("WebSocket connection established");
 
         let (mut write, mut read) = ws_stream.split();
         let mut received = 0u64;
+        let stable_at = Instant::now() + STABLE_AFTER;
         let mut summary_at = Instant::now() + SUMMARY_INTERVAL;
 
         while let Some(msg) = timeout(stale_after, read.next()).await.context("no data")? {
-            match msg? {
+            let msg = msg?;
+            if Instant::now() >= stable_at {
+                self.connection_manager.reset_backoff();
+            }
+            match msg {
                 Message::Text(text) => {
-                    self.connection_manager.reset_backoff();
                     received += 1;
                     if let Some(normalized) = self.process_message(&text) {
                         self.publish_to_kafka(&normalized).await?;
                     }
                 }
                 Message::Ping(ping) => {
-                    self.connection_manager.reset_backoff();
                     let _ = write.send(Message::Pong(ping)).await;
                 }
                 Message::Close(close_frame) => {
@@ -148,10 +155,20 @@ impl Collector {
 }
 
 fn combined_stream_url(base_url: &str, symbols: &[String]) -> anyhow::Result<String> {
+    let host = ["ws://", "wss://"].iter().find_map(|scheme| base_url.strip_prefix(scheme));
+    anyhow::ensure!(
+        host.is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace)),
+        "binance_base_url must be ws://host or wss://host, not {base_url:?}"
+    );
+
     let mut names: Vec<String> = Vec::new();
     for symbol in symbols {
         let name = symbol.trim().to_lowercase();
         anyhow::ensure!(!name.is_empty(), "empty entry in symbols");
+        anyhow::ensure!(
+            name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)),
+            "symbols must be names such as btcusdt, not {symbol:?}"
+        );
         if !names.contains(&name) {
             names.push(name);
         }
@@ -185,5 +202,22 @@ mod tests {
     fn rejects_empty_symbols() {
         assert!(url(&["btcusdt", " "]).is_err());
         assert!(url(&[]).is_err());
+    }
+
+    #[test]
+    fn rejects_symbols_that_would_break_the_url() {
+        for symbol in ["btc usdt", "btc/usdt", "btcusdt?x", "btcusdt ethusdt", "btc\tusdt"] {
+            let error = url(&[symbol]).unwrap_err().to_string();
+            assert!(error.contains(&format!("{symbol:?}")), "{error}");
+        }
+    }
+
+    #[test]
+    fn rejects_a_base_url_that_is_not_a_websocket() {
+        for base in ["https://example", "example:443", "", "ws://", "wss://exa mple"] {
+            let error = combined_stream_url(base, &["btcusdt".to_string()]).unwrap_err();
+            assert!(error.to_string().starts_with("binance_base_url must be"), "{error}");
+        }
+        assert!(combined_stream_url("ws://localhost:8080", &["btcusdt".to_string()]).is_ok());
     }
 }

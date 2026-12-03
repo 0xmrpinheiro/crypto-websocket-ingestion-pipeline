@@ -31,6 +31,7 @@ impl Collector {
             .env("COLLECTOR__METRICS_PORT", metrics_port.to_string())
             .envs(env.iter().copied())
             .stdout(Stdio::from(File::create(&log).unwrap()))
+            .stderr(Stdio::from(File::options().append(true).open(&log).unwrap()))
             .spawn()
             .expect("start crypto-collector");
         Self { child, metrics_port, log }
@@ -38,6 +39,26 @@ impl Collector {
 
     pub fn exit_status(&mut self) -> Option<ExitStatus> {
         self.child.try_wait().expect("query crypto-collector")
+    }
+
+    /// Ask the collector to stop, as `docker stop` does, and wait until it has.
+    #[cfg(unix)]
+    pub fn terminate(&mut self) -> ExitStatus {
+        let pid = self.child.id().to_string();
+        assert!(Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        self.child.wait().unwrap()
+    }
+
+    /// Wait until the collector has stopped by itself.
+    pub async fn wait_for_exit(&mut self) -> ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = self.exit_status() {
+                return status;
+            }
+            assert!(Instant::now() < deadline, "the collector must exit");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub fn log(&self) -> String {

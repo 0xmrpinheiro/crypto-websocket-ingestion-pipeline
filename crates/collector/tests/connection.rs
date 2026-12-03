@@ -65,6 +65,60 @@ async fn waits_longer_before_each_reconnect() {
 }
 
 #[tokio::test]
+async fn one_message_does_not_make_a_connection_stable() {
+    let (url, connections) = server(|mut socket| async move {
+        let _ = socket.send(Message::Text(TRADE.trim().into())).await;
+        let _ = socket.close(None).await;
+    })
+    .await;
+    let _collector = Collector::start("unstable", &url, &[]);
+
+    wait_for_connections(&connections, 1, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    // At 0 s, 1 s and 3 s, as above.
+    let count = connections.load(Ordering::SeqCst);
+    assert!((2..=3).contains(&count), "{count} connections in 5 s");
+}
+
+#[tokio::test]
+async fn a_long_connection_makes_the_next_delay_short_again() {
+    let number = Arc::new(AtomicUsize::new(0));
+    let (url, connections) = server(move |mut socket| {
+        let number = number.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if number == 2 {
+                tokio::time::sleep(Duration::from_secs(31)).await;
+                let _ = socket.send(Message::Ping(Vec::new())).await;
+            }
+            let _ = socket.close(None).await;
+        }
+    })
+    .await;
+    let _collector = Collector::start("stable", &url, &[]);
+
+    // The third connection starts after 1 s + 2 s and the next delay would be 4 s.
+    wait_for_connections(&connections, 3, Duration::from_secs(10)).await;
+    wait_for_connections(&connections, 4, Duration::from_secs(34)).await;
+}
+
+#[tokio::test]
+async fn refuses_wrong_settings_with_a_clear_message() {
+    let url = "ws://127.0.0.1:9";
+    for (number, base_url, name, value, message) in [
+        (1, url, "COLLECTOR__RECONNECT_BASE_DELAY_MS", "0", "reconnect_base_delay_ms must be"),
+        (2, url, "COLLECTOR__STALE_AFTER_MS", "0", "stale_after_ms must be"),
+        (3, url, "COLLECTOR__SYMBOLS", "btc usdt", "symbols must be names"),
+        (4, "https://x", "COLLECTOR__LOG_LEVEL", "info", "binance_base_url must be"),
+    ] {
+        let log = format!("wrong-setting-{number}");
+        let mut collector = Collector::start(&log, base_url, &[(name, value)]);
+        assert!(!collector.wait_for_exit().await.success());
+        assert!(collector.log().contains(message), "{}", collector.log());
+    }
+}
+
+#[tokio::test]
 async fn reconnects_when_the_server_goes_silent() {
     let (url, connections) = server(stay_open).await;
     let _collector = Collector::start("silent", &url, &[("COLLECTOR__STALE_AFTER_MS", "500")]);
