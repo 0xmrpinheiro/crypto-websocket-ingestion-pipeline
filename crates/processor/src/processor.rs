@@ -11,14 +11,17 @@ use rdkafka::message::{Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 use rdkafka::{Offset, TopicPartitionList};
 use sqlx::PgPool;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::{interval, Instant, MissedTickBehavior};
+use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tracing::{error, info, warn};
 
 const FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+/// Limit for each of the two steps of a shutdown: the last flush, leaving the group.
+const STOP_TIMEOUT: Duration = Duration::from_secs(4);
 /// Reading pauses when this many full batches wait for the database.
 const MAX_WAITING_BATCHES: usize = 10;
 
@@ -66,11 +69,14 @@ impl Processor {
         Ok(Self { config, consumer, dlq_producer, pool, metrics: Arc::new(metrics) })
     }
 
-    pub async fn run(self) -> anyhow::Result<()> {
+    /// Runs until `shutdown` completes, then stores what is left and leaves the
+    /// consumer group, so that the next processor can start reading at once.
+    pub async fn run(self, shutdown: impl Future<Output = ()>) -> anyhow::Result<()> {
         info!("Processor started, consuming from topics");
 
         let batch_size = self.config.batch_size.max(1);
         let max_waiting = batch_size.saturating_mul(MAX_WAITING_BATCHES);
+        tokio::pin!(shutdown);
         let mut batch = Batch::default();
         let mut paused = false;
         let mut retry_delay = FIRST_RETRY;
@@ -80,6 +86,7 @@ impl Processor {
 
         loop {
             let ticked = tokio::select! {
+                _ = &mut shutdown => break,
                 _ = flush_ticker.tick() => true,
                 received = self.consumer.recv() => {
                     match received {
@@ -104,7 +111,11 @@ impl Processor {
                 continue;
             }
 
-            match self.flush(&batch, CommitMode::Async).await {
+            let flushed = tokio::select! {
+                result = self.flush(&batch) => result,
+                _ = &mut shutdown => break,
+            };
+            match flushed {
                 Ok(()) => {
                     batch.clear();
                     retry_at = None;
@@ -123,6 +134,37 @@ impl Processor {
                 }
             }
         }
+
+        self.stop(batch).await;
+        Ok(())
+    }
+
+    async fn stop(self, batch: Batch) {
+        info!("Stopping with {} messages to flush", batch.len());
+        let stored = match timeout(STOP_TIMEOUT, self.store(&batch)).await {
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                warn!("Last flush failed, its messages will be read again: {e:#}");
+                false
+            }
+            Err(_) => {
+                warn!("Last flush took too long, its messages will be read again");
+                false
+            }
+        };
+
+        // These calls block, for a long time when Kafka is down.
+        let (done, closed) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            if stored && !batch.is_empty() {
+                self.commit_offsets(&batch, CommitMode::Sync);
+            }
+            drop(self);
+            let _ = done.send(());
+        });
+        if timeout(STOP_TIMEOUT, closed).await.is_err() {
+            warn!("Kafka did not confirm the end of the session in time");
+        }
     }
 
     fn receive(&self, batch: &mut Batch, message: &impl Message) {
@@ -140,10 +182,16 @@ impl Processor {
         }
     }
 
-    /// Store the batch, send unusable messages to the DLQ topic, then commit the
-    /// offsets. The order matters: after a failure at any point the whole batch can
-    /// be sent through again, because rows that are already stored are skipped.
-    async fn flush(&self, batch: &Batch, mode: CommitMode) -> anyhow::Result<()> {
+    async fn flush(&self, batch: &Batch) -> anyhow::Result<()> {
+        self.store(batch).await?;
+        self.commit_offsets(batch, CommitMode::Async);
+        Ok(())
+    }
+
+    /// Store the batch and send unusable messages to the DLQ topic. Offsets are
+    /// committed only after this succeeds. After a failure at any point the whole
+    /// batch can be sent through again, because rows already stored are skipped.
+    async fn store(&self, batch: &Batch) -> anyhow::Result<()> {
         let mut messages: Vec<&NormalizedMessage> = Vec::with_capacity(batch.len());
         let mut entry_of_message = Vec::with_capacity(batch.len());
         let mut unusable: Vec<(usize, String)> = Vec::new();
@@ -169,9 +217,7 @@ impl Processor {
             }
         }
 
-        self.send_to_dlq(batch, &unusable).await.context("DLQ")?;
-        self.commit_offsets(batch, mode);
-        Ok(())
+        self.send_to_dlq(batch, &unusable).await.context("DLQ")
     }
 
     /// Returns only after Kafka has confirmed every message.

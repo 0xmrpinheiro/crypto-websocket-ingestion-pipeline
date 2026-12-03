@@ -1,6 +1,6 @@
 use axum::{response::IntoResponse, routing::get, Router};
 use crypto_processor::{Processor, ProcessorConfig};
-use crypto_shared::Metrics;
+use crypto_shared::{shutdown_signal, Metrics};
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -19,6 +19,7 @@ async fn metrics_handler(metrics: axum::extract::State<Arc<Metrics>>) -> impl In
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let mut shutdown = std::pin::pin!(shutdown_signal()?);
     let config = ProcessorConfig::from_file("config/processor.toml")?;
     let metrics_port = config.metrics_port;
     tracing_subscriber::registry()
@@ -27,7 +28,10 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let metrics = Arc::new(Metrics::new().expect("Failed to create metrics"));
-    let processor = Processor::new(config, (*metrics).clone()).await?;
+    let processor = tokio::select! {
+        processor = Processor::new(config, (*metrics).clone()) => processor?,
+        _ = &mut shutdown => return Ok(()),
+    };
 
     // Start the HTTP server for health and metrics
     let app = Router::new()
@@ -40,7 +44,7 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::select! {
         result = axum::serve(listener, app) => result?,
-        result = processor.run() => result?,
+        result = processor.run(shutdown) => result?,
     }
 
     Ok(())

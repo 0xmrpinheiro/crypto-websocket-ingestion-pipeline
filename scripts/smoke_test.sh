@@ -6,6 +6,9 @@ set -euo pipefail
 cd -- "$(dirname -- "$0")/.."
 export COMPOSE_PROJECT_NAME="${SMOKE_PROJECT:-crypto-pipeline-smoke-$$-${RANDOM}}"
 export COLLECTOR__BINANCE_BASE_URL=ws://replay:8080
+# Other host ports than the demo, so both can run at the same time.
+export POSTGRES_HOST_PORT="${SMOKE_POSTGRES_PORT:-15432}" KAFKA_HOST_PORT="${SMOKE_KAFKA_PORT:-19092}"
+export COLLECTOR_HOST_PORT="${SMOKE_COLLECTOR_PORT:-19090}" PROCESSOR_HOST_PORT="${SMOKE_PROCESSOR_PORT:-19091}"
 # Git Bash must not rewrite paths that are meant for the containers.
 export MSYS_NO_PATHCONV=1
 
@@ -162,10 +165,36 @@ stage_outage() {
     wait_for 30 "offsets committed" lag_is_zero
 }
 
+stage_settings() {
+    echo "== Compose passes documented settings on to the containers"
+    local config
+    config=$(COLLECTOR__SYMBOLS=solusdt COLLECTOR__LOG_LEVEL=debug PROCESSOR__BATCH_SIZE=7 \
+        PROCESSOR__LOG_LEVEL=warn POSTGRES_HOST_PORT=25432 docker compose config)
+    for text in 'COLLECTOR__SYMBOLS: solusdt' 'COLLECTOR__LOG_LEVEL: debug' \
+        'PROCESSOR__BATCH_SIZE: "7"' 'PROCESSOR__LOG_LEVEL: warn' 'published: "25432"'; do
+        grep -qF "$text" <<< "$config" || fail "not in the Compose configuration: $text"
+    done
+}
+
+stage_stop() {
+    echo "== SIGTERM stops both programs cleanly and frees the partitions at once"
+    wait_for 90 "processor has its partitions" consumer_id
+    local old service code
+    old=$(consumer_id)
+    for service in processor collector; do
+        docker compose stop -t 10 "$service"
+        code=$(docker inspect -f '{{.State.ExitCode}}' "$(docker compose ps -aq "$service")")
+        [[ "$code" == 0 ]] || fail "$service exited with $code after SIGTERM"
+        echo "  $service exit code: $code"
+    done
+    docker compose start processor
+    wait_for 10 "processor has its partitions back" has_new_consumer "$old"
+}
+
 docker compose build collector
 docker compose up -d --no-build
 
-for stage in ${SMOKE_STAGES:-replay restart bad_rows lost_connection outage}; do
+for stage in ${SMOKE_STAGES:-settings replay restart bad_rows lost_connection outage stop}; do
     "stage_$stage"
 done
 echo "All stages passed"

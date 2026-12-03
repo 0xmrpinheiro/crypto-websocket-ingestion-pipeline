@@ -1,6 +1,6 @@
 use axum::{response::IntoResponse, routing::get, Router};
 use crypto_collector::{install_crypto_provider, Collector, CollectorConfig, ConnectionManager};
-use crypto_shared::Metrics;
+use crypto_shared::{shutdown_signal, Metrics};
 use std::sync::Arc;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -20,6 +20,7 @@ async fn metrics_handler(metrics: axum::extract::State<Arc<Metrics>>) -> impl In
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     install_crypto_provider();
+    let shutdown = shutdown_signal()?;
     let config = CollectorConfig::from_file("config/collector.toml")?;
     let metrics_port = config.metrics_port;
     tracing_subscriber::registry()
@@ -42,7 +43,8 @@ async fn main() -> anyhow::Result<()> {
 
     tokio::select! {
         result = axum::serve(listener, app) => result?,
-        result = collector.run() => result?,
+        result = collector.clone().run() => result?,
+        _ = shutdown => collector.stop().await,
     }
 
     Ok(())

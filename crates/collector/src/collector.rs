@@ -4,12 +4,14 @@ use crate::tls::client_config;
 use crypto_shared::{CircuitBreaker, Deduplicator, Metrics, NormalizedMessage};
 use futures::{stream::StreamExt, SinkExt};
 use rdkafka::config::ClientConfig;
-use rdkafka::producer::{FutureProducer, FutureRecord};
+use rdkafka::producer::{FutureProducer, FutureRecord, Producer};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 use tracing::{error, info, instrument, warn};
+
+const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Collector {
     config: CollectorConfig,
@@ -154,6 +156,17 @@ impl Collector {
             .await
             .map(|_| ())
             .map_err(|(e, _)| anyhow::anyhow!("Kafka send error: {}", e))
+    }
+
+    /// Wait until Kafka has confirmed the messages that are still queued.
+    pub async fn stop(&self) {
+        info!("Stopping, sending queued messages to Kafka");
+        let producer = self.kafka_producer.clone();
+        let flushed = tokio::task::spawn_blocking(move || producer.flush(STOP_TIMEOUT)).await;
+        if !matches!(flushed, Ok(Ok(()))) {
+            warn!("{} messages were not sent", self.kafka_producer.in_flight_count());
+            self.metrics.increment_errors();
+        }
     }
 
     fn build_combined_stream_url(&self) -> String {

@@ -42,36 +42,61 @@ The exact sample inputs are in [`fixtures/`](fixtures/).
 Run `docker compose logs collector processor` if the rows don't appear. Use
 `docker compose down` to stop the demo and keep your data. To start fresh,
 `docker compose down -v` also deletes the demo's Kafka and PostgreSQL volumes.
-From a shell with Bash, `bash scripts/smoke_test.sh` runs the same check in a
-separate Compose project and cleans up its own containers and volumes. Stop the
-regular demo first so the smoke test can use the same local ports.
+From a shell with Bash, `bash scripts/smoke_test.sh` runs the demo in a separate
+Compose project on other host ports. It also restarts the processor, sends bad
+messages, breaks the database connection and stops the programs, and checks that
+no event is lost or stored twice. It cleans up its own containers and volumes.
 
 ## Binance Spot and configuration
 
-Compose defaults to the replay. For live public market data, set
-`COLLECTOR__BINANCE_BASE_URL=wss://stream.binance.com:443` in a local `.env` file
-before starting the stack. The live endpoint must be available from your
-location; CI runs only against the bundled replay.
+Compose defaults to the replay. For live public market data, copy
+[`.env.example`](.env.example) to `.env` and uncomment
+`COLLECTOR__BINANCE_BASE_URL` before starting the stack. The live endpoint must be
+available from your location; CI runs only against the bundled replay.
 
 - [`config/collector.toml`](config/collector.toml): symbols, Kafka topics and
   brokers, WebSocket URL, reconnect backoff, and metrics port.
 - [`config/processor.toml`](config/processor.toml): Kafka brokers and topics,
   PostgreSQL URL, batch size, and metrics port.
-- Environment overrides use a `COLLECTOR__` or `PROCESSOR__` prefix and the flat
+- Environment variables override the files: `COLLECTOR__` or `PROCESSOR__` plus the
   setting name. Use comma-separated values for broker and symbol lists.
+- Compose passes these variables on from your shell or `.env`, except
+  `METRICS_PORT` and `TLS_CA_FILE`. Change the port on your machine with
+  `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `COLLECTOR_HOST_PORT` or
+  `PROCESSOR_HOST_PORT`.
+- `COLLECTOR__TLS_CA_FILE` names a PEM file with extra certificates to trust.
 
 Prometheus-format metrics are served on `http://localhost:9090/metrics`
 (collector) and `http://localhost:9091/metrics` (processor). Docker Compose
 uses a single Kafka broker and local demo credentials. This is a development
-stack, not a production deployment: it does not reconstruct a full order book,
-guarantee exactly-once processing, or support multiple exchanges. The processor
-does not persist Kafka offsets; restarting it can reprocess retained events.
+stack, not a production deployment: it does not rebuild a full order book or
+support multiple exchanges.
+
+## What can be lost
+
+- **Binance to Kafka is best effort.** Events sent while the collector is
+  disconnected are missed and not fetched later.
+- **Kafka to PostgreSQL delivers every event at least once and stores it once**, as
+  long as Kafka still holds it. The processor marks messages as read only after the
+  database has stored them. After a crash it may read some again; unique indexes
+  skip the copies.
+- **Messages that cannot be stored** (bad JSON, a price that is not a number) go to
+  the Kafka topic `crypto.dlq` with an `error` header.
+
+The processor updates the database schema when it starts. The first start on a
+database from an earlier version deletes duplicate rows and keeps the oldest copy,
+turns prices and quantities into numbers, and adds an `event_time` column.
 
 ## Development
 
 ```sh
 cargo test --locked --workspace
+TEST_DATABASE_URL=postgresql://postgres:password@localhost:5432/postgres \
+    cargo test --locked -p crypto-processor --test storage -- --ignored
 ```
+
+The second command needs a running PostgreSQL server; it creates and drops its own
+databases.
 
 The container build runs the workspace tests. Native builds also need a C/C++
 toolchain and CMake for `librdkafka`; on Windows, run Cargo from a Visual Studio
