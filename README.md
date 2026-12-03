@@ -45,7 +45,8 @@ Run `docker compose logs collector processor` if the rows don't appear. Use
 From a shell with Bash, `bash scripts/smoke_test.sh` runs the demo in a separate
 Compose project on other host ports. It also restarts the processor, sends bad
 messages, breaks the database connection and stops the programs, and checks that
-no event is lost or stored twice. It cleans up its own containers and volumes.
+none of these events is lost or stored twice. It cleans up its own containers and
+volumes.
 
 ## Binance Spot and configuration
 
@@ -68,31 +69,62 @@ available from your location; CI runs only against the bundled replay.
 
 Prometheus-format metrics are served on `http://localhost:9090/metrics`
 (collector) and `http://localhost:9091/metrics` (processor). Docker Compose
-uses a single Kafka broker and local demo credentials. This is a development
+uses a single Kafka broker and local demo credentials. The processor's `/health`
+answers with status 503 when a message has been waiting for more than 60 seconds
+because it cannot be stored. This is a development
 stack, not a production deployment: it does not rebuild a full order book or
 support multiple exchanges.
+
+The collector does not start with a delay of 0, a URL that is not `ws://` or
+`wss://`, or a symbol that is not a plain name.
 
 ## What can be lost
 
 - **Binance to Kafka is best effort.** Events sent while the collector is
-  disconnected are missed and not fetched later.
-- **Kafka to PostgreSQL delivers every event at least once and stores it once**, as
-  long as Kafka still holds it. The processor marks messages as read only after the
-  database has stored them. After a crash it may read some again; unique indexes
-  skip the copies.
-- **Messages that cannot be stored** (bad JSON, a price that is not a number) go to
-  the Kafka topic `crypto.dlq` with an `error` header.
+  disconnected or stopped are missed and not fetched later. An event that Kafka does
+  not accept within 30 seconds is dropped. While Kafka is down, up to 100,000 events
+  wait in memory; when that queue is full, reading from Binance slows down and each
+  event that still finds no room after 5 seconds is dropped. Every drop counts in
+  `errors_total`, and the log shows how many.
+- **Kafka to PostgreSQL: an event in Kafka is stored once, or goes to the DLQ if it
+  cannot be stored**, as long as Kafka still holds it. The processor marks messages
+  as read only after that. After a crash it may read some again; unique indexes skip
+  the copies. Two events count as the same when symbol and trade id, or stream and
+  final update id, are the same: the first one is kept.
+- **Messages that cannot be stored** (bad JSON, a price that is not a number, a name
+  of more than 200 bytes) go to the Kafka topic `crypto.dlq`. The `error` header says
+  why and `source` says where the message was: topic/partition/offset. A message that
+  is too large for that topic is cut to its first 1000 bytes; the whole one is at its
+  `source` for as long as Kafka keeps it. The same message can be in `crypto.dlq` more
+  than once, with the same `source`.
+- **While PostgreSQL or the DLQ is down** the processor keeps retrying and nothing is
+  marked as read. It stops reading after about ten batches.
+
+## Upgrading
+
+**Back up the database first**:
+`docker compose exec -T postgres pg_dump -U postgres crypto > backup.sql`
 
 The processor updates the database schema when it starts. The first start on a
 database from an earlier version deletes duplicate rows and keeps the oldest copy,
 turns prices and quantities into numbers, and adds an `event_time` column.
+
+Old rows that do not fit are not deleted. They move unchanged to the tables
+`trades_set_aside` and `order_books_set_aside`, which are empty if all rows fit. These
+are rows with a price, quantity or quote quantity that is not a plain decimal number
+(for example empty, `1,5` or `NaN`) or is very long, a time that PostgreSQL cannot
+hold, or a name of more than 200 bytes.
+
+All of this happens in one transaction. If it fails, for example because of a full
+disk or a view of your own on these tables, the data stays as it was and the processor
+stops with the reason. Compose starts it again and again until that is fixed.
 
 ## Development
 
 ```sh
 cargo test --locked --workspace
 TEST_DATABASE_URL=postgresql://postgres:password@localhost:5432/postgres \
-    cargo test --locked -p crypto-processor --test storage -- --ignored
+    cargo test --locked -p crypto-processor -- --ignored
 ```
 
 The second command needs a running PostgreSQL server; it creates and drops its own
