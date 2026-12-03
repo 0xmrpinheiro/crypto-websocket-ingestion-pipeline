@@ -98,6 +98,11 @@ TEST_DATABASE_URL=postgresql://postgres:password@localhost:5432/postgres \
 The second command needs a running PostgreSQL server; it creates and drops its own
 databases.
 
+`Cargo.lock` lists two crates with known security advisories that are never built:
+`rsa` (RUSTSEC-2023-0071) and `libsqlite3-sys` (RUSTSEC-2026-0459). They belong to the
+MySQL and SQLite parts of sqlx, which this project does not use. To check that they
+are not built, run `cargo tree -i rsa --target all`.
+
 The container build runs the workspace tests. Native builds also need a C/C++
 toolchain and CMake for `librdkafka`; on Windows, run Cargo from a Visual Studio
 Developer Command Prompt with C++ build tools installed.
