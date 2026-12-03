@@ -1,4 +1,6 @@
 use prometheus::{IntCounter, Registry};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Prometheus metrics for the crypto ingestion pipeline.
 ///
@@ -9,6 +11,7 @@ pub struct Metrics {
     pub errors: IntCounter,
     pub reconnects: IntCounter,
     registry: Registry,
+    unstored_since: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Metrics {
@@ -23,7 +26,8 @@ impl Metrics {
         registry.register(Box::new(errors.clone()))?;
         registry.register(Box::new(reconnects.clone()))?;
 
-        Ok(Self { messages_processed, errors, reconnects, registry })
+        let unstored_since = Arc::default();
+        Ok(Self { messages_processed, errors, reconnects, registry, unstored_since })
     }
 
     pub fn registry(&self) -> &Registry {
@@ -48,5 +52,15 @@ impl Metrics {
 
     pub fn increment_reconnects(&self) {
         self.reconnects.inc();
+    }
+
+    /// Note that the oldest unstored message arrived at this time, or that there is none.
+    pub fn set_unstored_since(&self, since: Option<Instant>) {
+        *self.unstored_since.lock().unwrap() = since;
+    }
+
+    /// How long the oldest unstored message has been waiting.
+    pub fn unstored_for(&self) -> Duration {
+        self.unstored_since.lock().unwrap().map_or(Duration::ZERO, |since| since.elapsed())
     }
 }

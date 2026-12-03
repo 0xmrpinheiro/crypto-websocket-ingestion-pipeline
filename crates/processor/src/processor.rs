@@ -144,6 +144,7 @@ impl Processor {
             match flushed {
                 Ok(()) => {
                     batch.clear();
+                    self.metrics.set_unstored_since(None);
                     retry_at = None;
                     retry_delay = FIRST_RETRY;
                     if paused {
@@ -194,6 +195,9 @@ impl Processor {
     }
 
     fn receive(&self, batch: &mut Batch, message: &impl Message) {
+        if batch.is_empty() {
+            self.metrics.set_unstored_since(Some(std::time::Instant::now()));
+        }
         let decoded = batch.push(
             message.topic(),
             message.partition(),
