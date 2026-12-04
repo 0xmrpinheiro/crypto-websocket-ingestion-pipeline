@@ -2,6 +2,9 @@ use config::{Config, File, FileFormat};
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// One day.
+const MAX_DELAY_MS: u64 = 86_400_000;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct CollectorConfig {
     pub kafka_brokers: Vec<String>,
@@ -50,7 +53,16 @@ impl CollectorConfig {
             ("stale_after_ms", self.stale_after_ms),
         ] {
             anyhow::ensure!(value > 0, "{name} must be greater than 0");
+            anyhow::ensure!(value <= MAX_DELAY_MS, "{name} must be at most {MAX_DELAY_MS}");
         }
+        for topic in [&self.kafka_topic_order_books, &self.kafka_topic_trades] {
+            anyhow::ensure!(!topic.trim().is_empty(), "a topic is empty");
+        }
+        let brokers = &self.kafka_brokers;
+        anyhow::ensure!(
+            !brokers.is_empty() && brokers.iter().all(|broker| !broker.trim().is_empty()),
+            "kafka_brokers is empty"
+        );
         Ok(())
     }
 }
@@ -60,7 +72,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_zero_delays() {
+    fn rejects_settings_that_never_work() {
         let good = CollectorConfig::from_file("../../config/collector.toml").unwrap();
         assert!(good.check().is_ok());
         for bad in [
@@ -69,6 +81,14 @@ mod tests {
             CollectorConfig { stale_after_ms: 0, ..good.clone() },
         ] {
             assert!(bad.check().unwrap_err().to_string().ends_with("must be greater than 0"));
+        }
+        for bad in [
+            CollectorConfig { reconnect_max_delay_ms: u64::MAX, ..good.clone() },
+            CollectorConfig { kafka_topic_trades: " ".into(), ..good.clone() },
+            CollectorConfig { kafka_brokers: vec![String::new()], ..good.clone() },
+            CollectorConfig { kafka_brokers: Vec::new(), ..good.clone() },
+        ] {
+            assert!(bad.check().is_err());
         }
     }
 }

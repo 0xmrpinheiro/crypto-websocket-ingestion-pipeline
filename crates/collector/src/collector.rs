@@ -8,6 +8,7 @@ use futures::{stream::StreamExt, SinkExt};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
+use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Message;
 use tokio_tungstenite::{connect_async_tls_with_config, Connector};
 use tracing::{debug, error, info, instrument, warn};
@@ -138,13 +139,20 @@ impl Collector {
     }
 
     /// Wait until Kafka has confirmed the messages that are still queued.
-    pub async fn stop(self: Arc<Self>) {
+    pub async fn stop(self: &Arc<Self>) {
         info!("Stopping, sending queued messages to Kafka");
         let this = self.clone();
         let unsent = tokio::task::spawn_blocking(move || this.publisher.flush(STOP_TIMEOUT)).await;
         match unsent {
-            Ok(0) => {}
-            Ok(count) => warn!("{} messages were not sent", count),
+            Ok(unsent) => {
+                for _ in 0..unsent {
+                    self.metrics.increment_errors();
+                }
+                let refused = self.publisher.take_failed();
+                if unsent > 0 || refused > 0 {
+                    warn!("{unsent} messages were not sent, {refused} not delivered to Kafka");
+                }
+            }
             Err(e) => warn!("Failed to send queued messages: {}", e),
         }
     }
@@ -155,9 +163,8 @@ impl Collector {
 }
 
 fn combined_stream_url(base_url: &str, symbols: &[String]) -> anyhow::Result<String> {
-    let host = ["ws://", "wss://"].iter().find_map(|scheme| base_url.strip_prefix(scheme));
     anyhow::ensure!(
-        host.is_some_and(|host| !host.is_empty() && !host.contains(char::is_whitespace)),
+        is_websocket_url(base_url),
         "binance_base_url must be ws://host or wss://host, not {base_url:?}"
     );
 
@@ -178,6 +185,19 @@ fn combined_stream_url(base_url: &str, symbols: &[String]) -> anyhow::Result<Str
     let streams: Vec<String> =
         names.iter().map(|name| format!("{name}@depth@100ms/{name}@trade")).collect();
     Ok(format!("{}/stream?streams={}", base_url.trim_end_matches('/'), streams.join("/")))
+}
+
+fn is_websocket_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<Uri>() else { return false };
+    let Some(authority) = uri.authority() else { return false };
+    let host = authority.host();
+    // `port()` is also empty for a port that is too large.
+    let has_bad_port = authority.port_u16().is_none() && authority.as_str().len() != host.len();
+    matches!(uri.scheme_str(), Some("ws" | "wss"))
+        && !host.is_empty()
+        && !has_bad_port
+        && uri.query().is_none()
+        && !url.contains('#')
 }
 
 #[cfg(test)]
@@ -214,10 +234,22 @@ mod tests {
 
     #[test]
     fn rejects_a_base_url_that_is_not_a_websocket() {
-        for base in ["https://example", "example:443", "", "ws://", "wss://exa mple"] {
+        for base in [
+            "https://example",
+            "example:443",
+            "",
+            "ws://",
+            "wss://exa mple",
+            "ws://example:99999",
+            "ws://example?x=1",
+            "ws://example#x",
+            "ws:///stream",
+        ] {
             let error = combined_stream_url(base, &["btcusdt".to_string()]).unwrap_err();
             assert!(error.to_string().starts_with("binance_base_url must be"), "{error}");
         }
-        assert!(combined_stream_url("ws://localhost:8080", &["btcusdt".to_string()]).is_ok());
+        for base in ["ws://localhost:8080", "wss://example/path", "ws://[::1]:80", "ws://[::1]"] {
+            assert!(combined_stream_url(base, &["btcusdt".to_string()]).is_ok(), "{base}");
+        }
     }
 }

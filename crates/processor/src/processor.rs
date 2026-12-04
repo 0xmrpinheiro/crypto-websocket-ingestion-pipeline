@@ -28,6 +28,11 @@ const MAX_WAITING_BATCHES: usize = 10;
 
 /// How much of a message that is too large for the DLQ is kept.
 const STUB_BYTES: usize = 1000;
+/// How much is sent to the DLQ at a time. Each part has to be confirmed within
+/// `message.timeout.ms`, also when the connection is slow.
+const DLQ_PART_BYTES: usize = 1_000_000;
+/// Sending to the DLQ for longer would keep us from polling, and Kafka would drop us.
+const DLQ_TIME: Duration = Duration::from_secs(60);
 
 /// Reports failed offset commits, which would otherwise be silent, and notes when
 /// Kafka has given us partitions.
@@ -63,6 +68,7 @@ pub struct Processor {
 
 impl Processor {
     pub async fn new(config: ProcessorConfig, metrics: Metrics) -> anyhow::Result<Self> {
+        config.check()?;
         let consumer: StreamConsumer<GroupContext> = ClientConfig::new()
             .set("bootstrap.servers", config.kafka_brokers.join(","))
             .set("group.id", "crypto-processor")
@@ -250,25 +256,47 @@ impl Processor {
         self.send_to_dlq(batch, &unusable).await.context("DLQ")
     }
 
-    /// Returns only after Kafka has confirmed every message.
+    /// Returns only after Kafka has confirmed every message. What was confirmed before
+    /// a failure is not sent again with the same batch.
     async fn send_to_dlq(&self, batch: &Batch, unusable: &[(usize, String)]) -> anyhow::Result<()> {
-        let mut deliveries = Vec::with_capacity(unusable.len());
-        for (index, reason) in unusable {
-            let entry = &batch.entries()[*index];
-            warn!("Sending {} to the DLQ: {}", entry.source, reason);
-            let delivery = self.deliver_to_dlq(entry, &entry.key, &entry.payload, reason);
-            deliveries.push((entry, reason, delivery));
-        }
-        for (entry, reason, delivery) in deliveries {
-            match delivery.await {
-                Err(e) if is_too_large(&e) => {
-                    let size = entry.payload.len();
-                    warn!("{} is too large for the DLQ, sending its start", entry.source);
-                    let reason = format!("start of a message of {size} bytes: {reason}");
-                    let start = &entry.payload[..size.min(STUB_BYTES)];
-                    self.deliver_to_dlq(entry, b"", start, &reason).await?;
+        let started = Instant::now();
+        let mut left: Vec<_> = unusable.iter().filter(|(i, _)| !batch.is_in_dlq(*i)).collect();
+        left.reverse();
+
+        while !left.is_empty() {
+            anyhow::ensure!(started.elapsed() < DLQ_TIME, "{} messages are left", left.len());
+            let mut bytes = 0;
+            let mut deliveries = Vec::new();
+            while let Some((index, reason)) = left.pop() {
+                let entry = &batch.entries()[*index];
+                warn!("Sending {} to the DLQ: {}", entry.source, reason);
+                let delivery = self.deliver_to_dlq(entry, &entry.key, &entry.payload, reason);
+                deliveries.push((*index, entry, reason, delivery));
+                bytes += entry.payload.len();
+                if bytes >= DLQ_PART_BYTES {
+                    break;
                 }
-                result => result?,
+            }
+
+            let mut failure = None;
+            for (index, entry, reason, delivery) in deliveries {
+                let result = match delivery.await {
+                    Err(e) if is_too_large(&e) => {
+                        let size = entry.payload.len();
+                        warn!("{} is too large for the DLQ, sending its start", entry.source);
+                        let reason = format!("start of a message of {size} bytes: {reason}");
+                        let start = &entry.payload[..size.min(STUB_BYTES)];
+                        self.deliver_to_dlq(entry, b"", start, &reason).await
+                    }
+                    result => result,
+                };
+                match result {
+                    Ok(()) => batch.mark_in_dlq(index),
+                    Err(e) => failure = Some(e),
+                }
+            }
+            if let Some(e) = failure {
+                return Err(e.into());
             }
         }
         Ok(())

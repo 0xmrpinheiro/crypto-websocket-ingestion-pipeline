@@ -1,5 +1,6 @@
 use crypto_shared::{NormalizedMessage, OrderLevel};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 /// Longest symbol or stream name. PostgreSQL cannot index very long texts.
 const MAX_NAME_BYTES: usize = 200;
@@ -20,6 +21,8 @@ pub struct Entry {
 pub struct Batch {
     entries: Vec<Entry>,
     last_offsets: HashMap<(String, i32), i64>,
+    /// Indexes of the entries that the DLQ has confirmed, so that a retry skips them.
+    in_dlq: Mutex<HashSet<usize>>,
 }
 
 impl Batch {
@@ -46,6 +49,14 @@ impl Batch {
         &self.entries
     }
 
+    pub fn is_in_dlq(&self, index: usize) -> bool {
+        self.in_dlq.lock().expect("not poisoned").contains(&index)
+    }
+
+    pub fn mark_in_dlq(&self, index: usize) {
+        self.in_dlq.lock().expect("not poisoned").insert(index);
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -64,6 +75,7 @@ impl Batch {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.last_offsets.clear();
+        self.in_dlq.lock().expect("not poisoned").clear();
     }
 }
 

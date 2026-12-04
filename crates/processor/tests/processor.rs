@@ -276,6 +276,32 @@ async fn repeats_a_message_that_the_dlq_refused() {
     .await;
 }
 
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn does_not_repeat_what_the_dlq_confirmed() {
+    with_database("processor_test_confirmed", |url| async move {
+        let kafka = Kafka::start(1);
+        for _ in 0..3 {
+            kafka.send(0, "k", &with_price("abc")).await;
+        }
+        // The first is accepted, the second is refused once.
+        let answers = [
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_NO_ERROR,
+            RDKafkaRespErr::RD_KAFKA_RESP_ERR_TOPIC_AUTHORIZATION_FAILED,
+        ];
+        kafka.cluster.request_errors(RDKafkaApiKey::Produce, &answers);
+
+        let processor = Running::start(&kafka, &url).await;
+        wait_for("committed", async || kafka.committed() == Some(3)).await;
+        processor.stop().await;
+
+        let sources: Vec<_> =
+            kafka.dlq().iter().map(|message| header(message, "source").to_string()).collect();
+        assert_eq!(sources.len(), 3, "{sources:?}");
+    })
+    .await;
+}
+
 /// A partition that another member had in between must not stay paused.
 /// Takes two minutes: the mock broker needs 44 seconds for each rebalance.
 #[tokio::test(flavor = "multi_thread")]

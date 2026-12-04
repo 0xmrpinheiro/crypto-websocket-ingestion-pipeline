@@ -73,11 +73,15 @@ uses a single Kafka broker and local demo credentials. This is a development
 stack, not a production deployment: it does not rebuild a full order book or
 support multiple exchanges.
 
-The processor's `/health` answers with status 503 when a message has waited more than
-60 seconds to be stored.
+The processor's `/health` answers with status 503 when a message that it has read has
+waited more than 60 seconds to be stored. It does not notice that Kafka is down, and it
+does not answer while the database is being upgraded.
 
-The collector does not start with a delay of 0, a URL that is not `ws://` or
-`wss://`, or a symbol that is not a plain name.
+The programs refuse settings that cannot work: for example a delay of 0, a URL that is
+not `ws://` or `wss://`, a symbol that is not a plain name, or an empty topic.
+
+Restart the processor after you delete and recreate a Kafka topic. It does not notice
+that the topic is a new one.
 
 ## What can be lost
 
@@ -102,7 +106,8 @@ that is not a number, or a name of more than 200 bytes.
 - The `error` header says why. The `source` header says where the message came from:
   topic/partition/offset.
 - A message that is too large for the topic is cut to its first 1000 bytes. The whole
-  message stays at its `source` for as long as Kafka keeps it.
+  message stays at its `source` for as long as Kafka keeps it. The topic must accept
+  messages of 4 KB, or the processor waits until it does.
 - The same message can appear more than once, with the same `source`.
 
 ## Upgrading from an earlier version
@@ -118,10 +123,14 @@ The processor updates the database when it starts. From an earlier version it:
 - deletes duplicate rows and keeps the oldest copy;
 - turns prices and quantities into numbers, and adds an `event_time` column;
 - moves rows that do not fit, unchanged, to the tables `trades_set_aside` and
-  `order_books_set_aside`. Both are empty if all rows fit. A row does not fit if a
+  `order_books_set_aside`. Both are empty if all rows fit. A trade does not fit if its
   price or quantity is not a plain decimal number (for example empty, `1,5` or `NaN`)
-  or is very long, if PostgreSQL cannot hold its time, or if a name has more than 200
-  bytes.
+  or is very long. A row of either kind does not fit if PostgreSQL cannot hold its time
+  or if a name has more than 200 bytes. Prices inside order books are not checked;
+- drops the table `dead_letter_queue`, which no version has used.
+
+With millions of rows this takes a while, and Docker shows the processor as unhealthy
+until it is done. Three million trades took about 30 seconds.
 
 This is all or nothing. If it fails, for example because the disk is full or because
 you made a view on these tables, the data stays as it was. The processor then stops and

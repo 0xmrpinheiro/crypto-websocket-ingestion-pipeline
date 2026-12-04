@@ -100,3 +100,24 @@ async fn sends_queued_events_before_it_stops() {
 
     assert_eq!(read(&kafka, "crypto.trades").len(), 50);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stops_in_time_when_kafka_does_not_answer() {
+    let kafka = kafka();
+    let events = (1..=50).map(|id| TRADE.trim().replace("424242", &id.to_string())).collect();
+    let url = server(events).await;
+    let env = [("COLLECTOR__KAFKA_BROKERS", kafka.bootstrap_servers())];
+    let env = env.each_ref().map(|(name, value)| (*name, value.as_str()));
+    kafka.broker_round_trip_time(1, Duration::from_secs(40)).unwrap();
+    let mut collector = Collector::start("kafka-silent", &url, &env);
+    collector.wait_for_messages(50, Duration::from_secs(10)).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let start = std::time::Instant::now();
+    assert!(collector.terminate().success());
+
+    assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+    let log = collector.log();
+    assert!(log.contains("50 messages were not sent"), "{log}");
+}

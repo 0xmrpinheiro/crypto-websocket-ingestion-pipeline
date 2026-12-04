@@ -27,7 +27,12 @@ async fn main() -> anyhow::Result<()> {
     tokio::select! {
         result = axum::serve(listener, app) => result?,
         result = collector.clone().run() => result?,
-        _ = shutdown => collector.stop().await,
+        _ = shutdown => {
+            collector.stop().await;
+            // Closing the Kafka client can take half a minute when Kafka does not answer,
+            // and there is nothing left to send.
+            std::process::exit(0);
+        }
     }
 
     Ok(())
