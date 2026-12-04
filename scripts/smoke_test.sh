@@ -100,8 +100,18 @@ get() {
         printf 'GET $3 HTTP/1.0\r\n\r\n' >&3; cat <&3" | tr -d '\r'
 }
 
+# answer_has SERVICE PORT PATH GREP_ARGUMENTS...
+# Reads the whole answer first: "get | grep -q" stops at the first match, and then "tr" on
+# Ubuntu 26.04 fails if more of the answer follows.
+answer_has() {
+    local answer
+    answer=$(get "$1" "$2" "$3") || return 1
+    shift 3
+    grep -q "$@" <<< "$answer"
+}
+
 health_is() {
-    get processor 9091 /health | grep -q "^HTTP/1.. $1 "
+    answer_has processor 9091 /health "^HTTP/1.. $1 "
 }
 
 replay_is_stored() {
@@ -114,7 +124,7 @@ stage_replay() {
     wait_for 120 "both rows stored" replay_is_stored
     for service in "collector 9090" "processor 9091"; do
         # shellcheck disable=SC2086 # two arguments
-        get $service /metrics | grep -qix 'content-type: text/plain; version=0.0.4' \
+        answer_has $service /metrics -ix 'content-type: text/plain; version=0.0.4' \
             || fail "$service: /metrics has no Content-Type"
     done
 }
@@ -129,7 +139,7 @@ stage_restart() {
     wait_for 60 "new trade stored" row_count trades "symbol = 'RESTART'" 1
     replay_is_stored || fail "the restart changed the replayed rows"
     wait_for 30 "offsets committed" lag_is_zero
-    get processor 9091 /metrics | grep -qx 'messages_processed_total 1' \
+    answer_has processor 9091 /metrics -x 'messages_processed_total 1' \
         || fail "the restarted processor must read only the new trade"
 }
 
