@@ -105,14 +105,16 @@ $env:COLLECTOR__BINANCE_BASE_URL = "wss://stream.binance.com:443"
 docker compose up -d --no-build
 ```
 
-Wait a minute, then look at the collector log:
+Wait a minute, then look at the collector log. This and the next commands are the
+same in PowerShell:
 
 ```sh
 docker compose logs collector
 ```
 
 Every 10 seconds it says how many messages it received. In one run (Windows 11,
-Docker Desktop, BTCUSDT and ETHUSDT, 60 seconds after `up` returned) it showed:
+Docker Desktop, BTCUSDT and ETHUSDT, 60 seconds after `up` returned) it showed
+this, without the time stamps and the `collector-1 |` prefix:
 
 ```text
 INFO crypto_collector::collector: Connecting to Binance WebSocket: wss://stream.binance.com:443/stream?streams=btcusdt@depth@100ms/btcusdt@trade/ethusdt@depth@100ms/ethusdt@trade
