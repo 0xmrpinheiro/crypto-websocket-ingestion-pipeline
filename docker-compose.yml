@@ -1,5 +1,8 @@
 x-pipeline: &pipeline
-  image: ${COMPOSE_PROJECT_NAME:-crypto-websocket-ingestion-pipeline}-app:local
+  image: ${PIPELINE_IMAGE:-crypto-websocket-ingestion-pipeline-app:local}
+  init: true
+  restart: unless-stopped
+  stop_grace_period: 15s
   build:
     context: .
     dockerfile: docker/Dockerfile
@@ -11,7 +14,7 @@ services:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: INTERNAL://:29092,CONTROLLER://:9093,HOST://:9092
-      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://localhost:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,HOST://localhost:${KAFKA_HOST_PORT:-9092}
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT,HOST:PLAINTEXT
       KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
@@ -22,7 +25,7 @@ services:
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /var/lib/kafka/data
     ports:
-      - "127.0.0.1:9092:9092"
+      - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
     volumes:
       - kafka-data:/var/lib/kafka/data
     healthcheck:
@@ -47,10 +50,9 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: password
     ports:
-      - "127.0.0.1:5432:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
-      - ./migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d crypto"]
       interval: 3s
@@ -70,10 +72,24 @@ services:
       replay:
         condition: service_started
     environment:
-      COLLECTOR__KAFKA_BROKERS: kafka:29092
+      COLLECTOR__KAFKA_BROKERS: ${COLLECTOR__KAFKA_BROKERS:-kafka:29092}
       COLLECTOR__BINANCE_BASE_URL: ${COLLECTOR__BINANCE_BASE_URL:-ws://replay:8080}
+      # A name without a value is passed on only when it is set in the shell or .env.
+      COLLECTOR__SYMBOLS:
+      COLLECTOR__KAFKA_TOPIC_ORDER_BOOKS:
+      COLLECTOR__KAFKA_TOPIC_TRADES:
+      COLLECTOR__RECONNECT_BASE_DELAY_MS:
+      COLLECTOR__RECONNECT_MAX_DELAY_MS:
+      COLLECTOR__STALE_AFTER_MS:
+      COLLECTOR__LOG_LEVEL:
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${COLLECTOR_HOST_PORT:-9090}:9090"
+    healthcheck:
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/9090"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
 
   processor:
     <<: *pipeline
@@ -84,10 +100,21 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      PROCESSOR__KAFKA_BROKERS: kafka:29092
-      PROCESSOR__POSTGRES_URL: postgresql://postgres:password@postgres:5432/crypto
+      PROCESSOR__KAFKA_BROKERS: ${PROCESSOR__KAFKA_BROKERS:-kafka:29092}
+      PROCESSOR__POSTGRES_URL: ${PROCESSOR__POSTGRES_URL:-postgresql://postgres:password@postgres:5432/crypto}
+      PROCESSOR__KAFKA_TOPIC_ORDER_BOOKS:
+      PROCESSOR__KAFKA_TOPIC_TRADES:
+      PROCESSOR__KAFKA_TOPIC_DLQ:
+      PROCESSOR__BATCH_SIZE:
+      PROCESSOR__LOG_LEVEL:
     ports:
-      - "127.0.0.1:9091:9091"
+      - "127.0.0.1:${PROCESSOR_HOST_PORT:-9091}:9091"
+    healthcheck:
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/9091; printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3; grep -q '^HTTP/1.. 200' <&3"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
 
 volumes:
   kafka-data:

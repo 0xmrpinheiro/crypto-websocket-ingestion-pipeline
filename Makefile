@@ -1,7 +1,7 @@
 .PHONY: dev test lint docker-up docker-down fmt clippy clean create-topics docker-build smoke
 
 dev:
-	cargo watch -x run --bin crypto-collector
+	cargo watch -x 'run --bin crypto-collector'
 
 test:
 	cargo test --locked --workspace
@@ -9,10 +9,10 @@ test:
 lint: clippy fmt
 
 clippy:
-	cargo clippy --workspace -- -D warnings
+	cargo clippy --locked --workspace --all-targets -- -D warnings
 
 fmt:
-	cargo fmt -- --check
+	cargo fmt --all -- --check
 
 docker-up:
 	docker compose up --build -d

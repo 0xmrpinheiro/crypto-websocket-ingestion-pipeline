@@ -25,10 +25,15 @@ async fn replay(stream: TcpStream) -> anyhow::Result<()> {
     }
     // Keep the socket open after the fixture so the collector doesn't reconnect
     // and replay indefinitely. A new connection gets the same pair of events.
-    while let Some(message) = websocket.next().await {
-        if message?.is_close() {
-            break;
+    // Ping like the exchange does, so the collector sees a live connection.
+    let mut ping = tokio::time::interval(std::time::Duration::from_secs(20));
+    loop {
+        tokio::select! {
+            message = websocket.next() => match message.transpose()? {
+                Some(message) if !message.is_close() => {}
+                _ => return Ok(()),
+            },
+            _ = ping.tick() => websocket.send(Message::Ping(Vec::new())).await?,
         }
     }
-    Ok(())
 }

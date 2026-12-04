@@ -30,19 +30,11 @@ pub struct Trade {
     pub is_buyer_maker: bool,
 }
 
-/// A heartbeat message indicating the stream is alive.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Heartbeat {
-    pub stream_id: String,
-    pub timestamp: i64,
-}
-
 /// An enum representing all normalized message types in the pipeline.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum NormalizedMessage {
     OrderBook(OrderBookUpdate),
     Trade(Trade),
-    Heartbeat(Heartbeat),
 }
 
 impl NormalizedMessage {
@@ -50,7 +42,6 @@ impl NormalizedMessage {
         match self {
             NormalizedMessage::OrderBook(ob) => &ob.stream_id,
             NormalizedMessage::Trade(t) => &t.stream_id,
-            NormalizedMessage::Heartbeat(h) => &h.stream_id,
         }
     }
 
@@ -58,7 +49,6 @@ impl NormalizedMessage {
         match self {
             NormalizedMessage::OrderBook(ob) => Some(&ob.symbol),
             NormalizedMessage::Trade(t) => Some(&t.symbol),
-            NormalizedMessage::Heartbeat(_) => None,
         }
     }
 
@@ -66,7 +56,6 @@ impl NormalizedMessage {
         match self {
             NormalizedMessage::OrderBook(ob) => ob.timestamp,
             NormalizedMessage::Trade(t) => t.timestamp,
-            NormalizedMessage::Heartbeat(h) => h.timestamp,
         }
     }
 
@@ -79,7 +68,6 @@ impl NormalizedMessage {
             NormalizedMessage::Trade(t) => {
                 format!("{}-{}", base, t.trade_id)
             }
-            NormalizedMessage::Heartbeat(_) => base,
         }
     }
 }
@@ -124,7 +112,6 @@ pub struct BinanceTrade {
     pub q: String,
     pub T: i64,
     pub m: bool,
-    pub M: bool,
 }
 
 impl From<BinanceOrderBook> for OrderBookUpdate {
@@ -195,6 +182,37 @@ mod tests {
         assert_eq!(trade.symbol, "BTCUSDT");
         assert_eq!(trade.trade_id, 424242);
         assert_eq!(trade.quantity, "0.001");
+    }
+
+    fn trade_event(id: u64, maker: bool) -> NormalizedMessage {
+        let json = format!(
+            r#"{{"stream":"s@trade","data":{{"e":"trade","E":200,"s":"S","t":{id},
+                "p":"1","q":"2","T":100,"m":{maker}}}}}"#
+        );
+        serde_json::from_str::<BinanceStreamEvent>(&json).unwrap().into()
+    }
+
+    #[test]
+    fn keeps_the_trade_time_and_the_maker_side() {
+        for maker in [true, false] {
+            let NormalizedMessage::Trade(trade) = trade_event(1, maker) else {
+                panic!("expected a trade");
+            };
+            assert_eq!((trade.timestamp, trade.is_buyer_maker), (100, maker));
+        }
+    }
+
+    #[test]
+    fn trades_at_the_same_time_have_different_ids() {
+        assert_eq!(trade_event(1, true).id(), trade_event(1, true).id());
+        assert_ne!(trade_event(1, true).id(), trade_event(2, true).id());
+    }
+
+    #[test]
+    fn parses_a_trade_without_the_unused_field_m() {
+        let json = include_str!("../../../fixtures/binance-trade.json").replace(",\"M\":true", "");
+        assert!(!json.contains("\"M\""));
+        assert!(serde_json::from_str::<BinanceStreamEvent>(&json).is_ok());
     }
 
     #[test]

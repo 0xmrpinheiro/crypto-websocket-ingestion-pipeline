@@ -1,5 +1,9 @@
 use config::{Config, File, FileFormat};
 use serde::Deserialize;
+use std::path::PathBuf;
+
+/// One day.
+const MAX_DELAY_MS: u64 = 86_400_000;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CollectorConfig {
@@ -10,24 +14,18 @@ pub struct CollectorConfig {
     pub symbols: Vec<String>,
     pub reconnect_base_delay_ms: u64,
     pub reconnect_max_delay_ms: u64,
+    /// A connection on which nothing arrives for this long is replaced.
+    #[serde(default = "default_stale_after_ms")]
+    pub stale_after_ms: u64,
     pub metrics_port: u16,
     pub log_level: String,
+    /// PEM file with extra certificates to trust for `wss://`. Optional.
+    #[serde(default)]
+    pub tls_ca_file: Option<PathBuf>,
 }
 
-impl Default for CollectorConfig {
-    fn default() -> Self {
-        Self {
-            kafka_brokers: vec!["localhost:9092".to_string()],
-            kafka_topic_order_books: "crypto.order_books".to_string(),
-            kafka_topic_trades: "crypto.trades".to_string(),
-            binance_base_url: "wss://stream.binance.com:443".to_string(),
-            symbols: vec!["btcusdt".to_string(), "ethusdt".to_string()],
-            reconnect_base_delay_ms: 1000,
-            reconnect_max_delay_ms: 30000,
-            metrics_port: 9090,
-            log_level: "info".to_string(),
-        }
-    }
+fn default_stale_after_ms() -> u64 {
+    60_000
 }
 
 impl CollectorConfig {
@@ -45,5 +43,52 @@ impl CollectorConfig {
             .build()?;
 
         config.try_deserialize()
+    }
+
+    /// Zero would mean reconnecting without a pause, or never connecting.
+    pub fn check(&self) -> anyhow::Result<()> {
+        for (name, value) in [
+            ("reconnect_base_delay_ms", self.reconnect_base_delay_ms),
+            ("reconnect_max_delay_ms", self.reconnect_max_delay_ms),
+            ("stale_after_ms", self.stale_after_ms),
+        ] {
+            anyhow::ensure!(value > 0, "{name} must be greater than 0");
+            anyhow::ensure!(value <= MAX_DELAY_MS, "{name} must be at most {MAX_DELAY_MS}");
+        }
+        for topic in [&self.kafka_topic_order_books, &self.kafka_topic_trades] {
+            anyhow::ensure!(!topic.trim().is_empty(), "a topic is empty");
+        }
+        let brokers = &self.kafka_brokers;
+        anyhow::ensure!(
+            !brokers.is_empty() && brokers.iter().all(|broker| !broker.trim().is_empty()),
+            "kafka_brokers is empty"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_settings_that_never_work() {
+        let good = CollectorConfig::from_file("../../config/collector.toml").unwrap();
+        assert!(good.check().is_ok());
+        for bad in [
+            CollectorConfig { reconnect_base_delay_ms: 0, ..good.clone() },
+            CollectorConfig { reconnect_max_delay_ms: 0, ..good.clone() },
+            CollectorConfig { stale_after_ms: 0, ..good.clone() },
+        ] {
+            assert!(bad.check().unwrap_err().to_string().ends_with("must be greater than 0"));
+        }
+        for bad in [
+            CollectorConfig { reconnect_max_delay_ms: u64::MAX, ..good.clone() },
+            CollectorConfig { kafka_topic_trades: " ".into(), ..good.clone() },
+            CollectorConfig { kafka_brokers: vec![String::new()], ..good.clone() },
+            CollectorConfig { kafka_brokers: Vec::new(), ..good.clone() },
+        ] {
+            assert!(bad.check().is_err());
+        }
     }
 }

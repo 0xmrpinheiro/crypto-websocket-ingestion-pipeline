@@ -1,4 +1,4 @@
-use moka::future::Cache;
+use moka::sync::Cache;
 use std::time::Duration;
 
 /// Time-windowed deduplicator using an LRU cache.
@@ -19,18 +19,18 @@ impl Deduplicator {
     }
 
     /// Check if the given ID has already been seen.
-    pub async fn seen(&self, id: &str) -> bool {
-        self.cache.get(id).await.is_some()
+    pub fn seen(&self, id: &str) -> bool {
+        self.cache.get(id).is_some()
     }
 
     /// Mark the given ID as seen.
-    pub async fn mark_seen(&self, id: String) {
-        self.cache.insert(id, ()).await;
+    pub fn mark_seen(&self, id: String) {
+        self.cache.insert(id, ());
     }
 
     /// Remove an ID from the cache (manual eviction).
-    pub async fn remove(&self, id: &str) {
-        self.cache.invalidate(id).await;
+    pub fn remove(&self, id: &str) {
+        self.cache.invalidate(id);
     }
 }
 
@@ -44,25 +44,25 @@ impl Default for Deduplicator {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn deduplicator_identifies_duplicates() {
+    #[test]
+    fn deduplicator_identifies_duplicates() {
         let dedup = Deduplicator::new(100, Duration::from_secs(60));
 
-        assert!(!dedup.seen("msg-1").await);
-        dedup.mark_seen("msg-1".to_string()).await;
-        assert!(dedup.seen("msg-1").await);
+        assert!(!dedup.seen("msg-1"));
+        dedup.mark_seen("msg-1".to_string());
+        assert!(dedup.seen("msg-1"));
     }
 
-    #[tokio::test]
-    async fn deduplicator_different_messages() {
+    #[test]
+    fn deduplicator_different_messages() {
         let dedup = Deduplicator::new(100, Duration::from_secs(60));
 
-        assert!(!dedup.seen("msg-1").await);
-        assert!(!dedup.seen("msg-2").await);
+        assert!(!dedup.seen("msg-1"));
+        assert!(!dedup.seen("msg-2"));
 
-        dedup.mark_seen("msg-1".to_string()).await;
+        dedup.mark_seen("msg-1".to_string());
 
-        assert!(dedup.seen("msg-1").await);
-        assert!(!dedup.seen("msg-2").await);
+        assert!(dedup.seen("msg-1"));
+        assert!(!dedup.seen("msg-2"));
     }
 }

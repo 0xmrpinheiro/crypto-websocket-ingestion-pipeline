@@ -1,6 +1,9 @@
 use config::{Config, File, FileFormat};
 use serde::Deserialize;
 
+/// Up to ten batches wait in memory.
+const MAX_BATCH_SIZE: usize = 100_000;
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProcessorConfig {
     pub kafka_brokers: Vec<String>,
@@ -11,21 +14,6 @@ pub struct ProcessorConfig {
     pub metrics_port: u16,
     pub batch_size: usize,
     pub log_level: String,
-}
-
-impl Default for ProcessorConfig {
-    fn default() -> Self {
-        Self {
-            kafka_brokers: vec!["localhost:9092".to_string()],
-            kafka_topic_order_books: "crypto.order_books".to_string(),
-            kafka_topic_trades: "crypto.trades".to_string(),
-            kafka_topic_dlq: "crypto.dlq".to_string(),
-            postgres_url: "postgresql://postgres:password@localhost:5432/crypto".to_string(),
-            batch_size: 100,
-            metrics_port: 9091,
-            log_level: "info".to_string(),
-        }
-    }
 }
 
 impl ProcessorConfig {
@@ -42,5 +30,55 @@ impl ProcessorConfig {
             .build()?;
 
         config.try_deserialize()
+    }
+
+    /// These would start, but never work.
+    pub fn check(&self) -> anyhow::Result<()> {
+        let dlq = &self.kafka_topic_dlq;
+        let topics = [&self.kafka_topic_trades, &self.kafka_topic_order_books, dlq];
+        anyhow::ensure!(topics.iter().all(|topic| !topic.trim().is_empty()), "a topic is empty");
+        anyhow::ensure!(
+            !topics[..2].contains(&dlq),
+            "kafka_topic_dlq must not be a topic that is read"
+        );
+        let brokers = &self.kafka_brokers;
+        anyhow::ensure!(
+            !brokers.is_empty() && brokers.iter().all(|broker| !broker.trim().is_empty()),
+            "kafka_brokers is empty"
+        );
+        anyhow::ensure!(
+            (1..=MAX_BATCH_SIZE).contains(&self.batch_size),
+            "batch_size must be 1 to {MAX_BATCH_SIZE}"
+        );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_settings_that_never_work() {
+        let good = ProcessorConfig::from_file("../../config/processor.toml").unwrap();
+        good.check().unwrap();
+        let trades = good.kafka_topic_trades.clone();
+        for (bad, message) in [
+            (
+                ProcessorConfig { kafka_topic_dlq: String::new(), ..good.clone() },
+                "a topic is empty",
+            ),
+            (ProcessorConfig { kafka_topic_dlq: trades, ..good.clone() }, "kafka_topic_dlq must"),
+            (
+                ProcessorConfig { kafka_brokers: vec![String::new()], ..good.clone() },
+                "kafka_brokers",
+            ),
+            (ProcessorConfig { kafka_brokers: Vec::new(), ..good.clone() }, "kafka_brokers"),
+            (ProcessorConfig { batch_size: 0, ..good.clone() }, "batch_size must be"),
+            (ProcessorConfig { batch_size: 1_000_000, ..good.clone() }, "batch_size must be"),
+        ] {
+            let error = bad.check().unwrap_err().to_string();
+            assert!(error.starts_with(message), "{error}");
+        }
     }
 }

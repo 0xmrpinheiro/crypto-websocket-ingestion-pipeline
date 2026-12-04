@@ -1,14 +1,17 @@
-use prometheus::{Histogram, HistogramOpts, IntCounter, Registry};
+use prometheus::{IntCounter, Registry};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Prometheus metrics for the crypto ingestion pipeline.
 ///
-/// Tracks message throughput, errors, reconnects, and processing latency.
+/// Tracks message throughput, errors, and reconnects.
 #[derive(Clone)]
 pub struct Metrics {
     pub messages_processed: IntCounter,
     pub errors: IntCounter,
     pub reconnects: IntCounter,
-    pub message_latency: Histogram,
+    registry: Registry,
+    unstored_since: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Metrics {
@@ -17,21 +20,18 @@ impl Metrics {
             IntCounter::new("messages_processed_total", "Total messages processed")?;
         let errors = IntCounter::new("errors_total", "Total errors")?;
         let reconnects = IntCounter::new("reconnect_count", "Reconnect attempts")?;
-        let message_latency = Histogram::with_opts(HistogramOpts::new(
-            "message_latency_seconds",
-            "Message processing latency",
-        ))?;
 
-        Ok(Self { messages_processed, errors, reconnects, message_latency })
+        let registry = Registry::new();
+        registry.register(Box::new(messages_processed.clone()))?;
+        registry.register(Box::new(errors.clone()))?;
+        registry.register(Box::new(reconnects.clone()))?;
+
+        let unstored_since = Arc::default();
+        Ok(Self { messages_processed, errors, reconnects, registry, unstored_since })
     }
 
-    pub fn registry(&self) -> Registry {
-        let registry = Registry::new();
-        let _ = registry.register(Box::new(self.messages_processed.clone()));
-        let _ = registry.register(Box::new(self.errors.clone()));
-        let _ = registry.register(Box::new(self.reconnects.clone()));
-        let _ = registry.register(Box::new(self.message_latency.clone()));
-        registry
+    pub fn registry(&self) -> &Registry {
+        &self.registry
     }
 }
 
@@ -54,14 +54,13 @@ impl Metrics {
         self.reconnects.inc();
     }
 
-    pub async fn record_latency<F, Fut>(&self, f: F) -> Result<(), prometheus::Error>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future,
-    {
-        let start = std::time::Instant::now();
-        f().await;
-        self.message_latency.observe(start.elapsed().as_secs_f64());
-        Ok(())
+    /// Note that the oldest unstored message arrived at this time, or that there is none.
+    pub fn set_unstored_since(&self, since: Option<Instant>) {
+        *self.unstored_since.lock().unwrap() = since;
+    }
+
+    /// How long the oldest unstored message has been waiting.
+    pub fn unstored_for(&self) -> Duration {
+        self.unstored_since.lock().unwrap().map_or(Duration::ZERO, |since| since.elapsed())
     }
 }
