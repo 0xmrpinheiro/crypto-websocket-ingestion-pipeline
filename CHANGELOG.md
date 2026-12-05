@@ -18,6 +18,8 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- The project is licensed under MIT or Apache-2.0, at your option. Before, it was
+  MIT only.
 - Each event is stored once. Two trades are the same when symbol and trade id match;
   two order-book updates when stream and final update id match. Unique indexes make
   the database refuse copies.
