@@ -52,6 +52,14 @@ All notable changes to this project are listed here. The format follows
   than 60 seconds to be stored.
 - `/metrics` sends a Content-Type, which Prometheus 3 needs.
 - sqlx is now 0.8, which removes known vulnerabilities from the build.
+- Dependencies upgraded: rdkafka 0.40 (bundled librdkafka 2.16.0), sqlx 0.9,
+  axum 0.8, tokio-tungstenite 0.30, prometheus 0.14 and config 0.15. sqlx 0.9 no
+  longer brings `rsa` into `Cargo.lock`, so `cargo audit` no longer ignores
+  RUSTSEC-2023-0071.
+- The collector's `wss://` connections use the aws-lc-rs crypto provider of rustls
+  instead of *ring*, which rustls 0.23.48 deprecates because it has no post-quantum
+  algorithms. The TLS handshake now offers the post-quantum key exchange
+  X25519MLKEM768 first, with X25519 and the NIST curves still available.
 - Docker Compose passes the documented settings on, the host ports can be changed,
   and both programs have a restart policy and a health check.
 - PostgreSQL and Kafka get 60 seconds to start before a failed health check counts,

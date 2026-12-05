@@ -6,7 +6,9 @@ use crypto_shared::{lag_seconds, Metrics, NormalizedMessage};
 use prometheus::HistogramVec;
 use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
-use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer};
+use rdkafka::consumer::{
+    BaseConsumer, CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer,
+};
 use rdkafka::error::{KafkaError, KafkaResult, RDKafkaErrorCode};
 use rdkafka::message::{Header, Message, OwnedHeaders};
 use rdkafka::producer::{FutureProducer, FutureRecord};
@@ -52,7 +54,7 @@ impl ConsumerContext for GroupContext {
         }
     }
 
-    fn post_rebalance<'a>(&self, rebalance: &Rebalance<'a>) {
+    fn post_rebalance(&self, _consumer: &BaseConsumer<Self>, rebalance: &Rebalance<'_>) {
         if matches!(rebalance, Rebalance::Assign(_)) {
             self.newly_assigned.store(true, Ordering::Relaxed);
         }

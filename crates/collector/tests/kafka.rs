@@ -36,7 +36,7 @@ async fn server(events: Vec<String>) -> String {
             tokio::spawn(async move {
                 let mut socket = accept_async(stream).await.unwrap();
                 for event in events {
-                    socket.send(tungstenite::Message::Text(event)).await.unwrap();
+                    socket.send(tungstenite::Message::Text(event.into())).await.unwrap();
                 }
                 while let Some(Ok(_)) = socket.next().await {}
             });

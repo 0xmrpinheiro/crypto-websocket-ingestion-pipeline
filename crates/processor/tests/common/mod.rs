@@ -2,6 +2,7 @@
 
 use crypto_shared::{NormalizedMessage, OrderBookUpdate, Trade};
 use sqlx::postgres::PgPool;
+use sqlx::AssertSqlSafe;
 use std::future::Future;
 
 /// Run `test` with the URL of a new, empty database and drop it afterwards.
@@ -9,20 +10,20 @@ pub async fn with_database<F: Future<Output = ()>>(name: &str, test: impl FnOnce
     let admin_url = std::env::var("TEST_DATABASE_URL").expect("set TEST_DATABASE_URL");
     let admin = PgPool::connect(&admin_url).await.unwrap();
     let drop_database = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
-    sqlx::query(&drop_database).execute(&admin).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {name}")).execute(&admin).await.unwrap();
+    sqlx::query(AssertSqlSafe(drop_database.as_str())).execute(&admin).await.unwrap();
+    sqlx::query(AssertSqlSafe(format!("CREATE DATABASE {name}"))).execute(&admin).await.unwrap();
 
     let (server, _) = admin_url.rsplit_once('/').unwrap();
     test(format!("{server}/{name}")).await;
-    sqlx::query(&drop_database).execute(&admin).await.unwrap();
+    sqlx::query(AssertSqlSafe(drop_database.as_str())).execute(&admin).await.unwrap();
 }
 
 pub async fn text(pool: &PgPool, query: &str) -> String {
-    sqlx::query_scalar(query).fetch_one(pool).await.unwrap()
+    sqlx::query_scalar(AssertSqlSafe(query)).fetch_one(pool).await.unwrap()
 }
 
 pub async fn execute(pool: &PgPool, sql: &str) {
-    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    sqlx::raw_sql(AssertSqlSafe(sql)).execute(pool).await.unwrap();
 }
 
 pub fn trade(symbol: &str, trade_id: u64) -> NormalizedMessage {
