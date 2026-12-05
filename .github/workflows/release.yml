@@ -2,10 +2,11 @@ name: Release image
 
 # Builds the image (collector, processor and replay server) for amd64 and arm64,
 # each on its own kind of runner, and publishes it to the GitHub Container Registry
-# as ghcr.io/<owner>/<repository>. Runs only for a pushed tag such as v0.1.0.
+# as ghcr.io/<owner>/<repository>, in lower case. Runs only for a pushed version
+# tag such as v0.1.0 or v0.1.0-rc.1.
 on:
   push:
-    tags: ["v*"]
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
 
 permissions:
   contents: read
@@ -13,9 +14,6 @@ permissions:
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
-
-env:
-  IMAGE: ghcr.io/${{ github.repository }}
 
 jobs:
   build:
@@ -34,6 +32,9 @@ jobs:
       contents: read
       packages: write
     steps:
+      # The registry takes only lower-case names, and owner names can have capitals.
+      - name: Image name in lower case
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
@@ -82,6 +83,9 @@ jobs:
       contents: read
       packages: write
     steps:
+      # The registry takes only lower-case names, and owner names can have capitals.
+      - name: Image name in lower case
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
       - uses: actions/download-artifact@v8
         with:
           path: ${{ runner.temp }}/digests

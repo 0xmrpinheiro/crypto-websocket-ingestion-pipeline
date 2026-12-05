@@ -213,7 +213,7 @@ stage_settings() {
     local broker
     broker=$(docker compose exec -T kafka /opt/kafka/bin/kafka-configs.sh --bootstrap-server kafka:29092 \
         --entity-type brokers --entity-name 1 --describe --all)
-    for text in 'log.retention.hours=72 ' 'log.retention.bytes=2147483648 ' 'log.segment.bytes=104857600 '; do
+    for text in 'log.retention.hours=72 ' 'log.retention.bytes=2147483648 ' 'log.segment.bytes=104857600 '         'log.roll.hours=24 '; do
         grep -qF "$text" <<< "$broker" || fail "the broker setting is not $text"
     done
 }

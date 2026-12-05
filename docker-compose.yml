@@ -24,13 +24,15 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /var/lib/kafka/data
-      # How long Kafka keeps events, for each topic: until they are older than
-      # KAFKA_RETENTION_HOURS or the topic is larger than KAFKA_RETENTION_BYTES.
-      # Kafka deletes whole segment files, so a topic can be up to one segment larger.
-      # See "Disk use" in the README.
+      # How long Kafka keeps events: until they are older than KAFKA_RETENTION_HOURS
+      # or the partition is larger than KAFKA_RETENTION_BYTES (each topic here has one
+      # partition). Kafka deletes whole segment files, so a partition can be up to one
+      # segment larger. A segment is closed at 100 MiB, or when it is 24 hours old and
+      # a new event arrives, so quiet topics are deleted too. See "Disk use" in the README.
       KAFKA_LOG_RETENTION_HOURS: ${KAFKA_RETENTION_HOURS:-72}
       KAFKA_LOG_RETENTION_BYTES: ${KAFKA_RETENTION_BYTES:-2147483648}
       KAFKA_LOG_SEGMENT_BYTES: 104857600
+      KAFKA_LOG_ROLL_HOURS: 24
     ports:
       - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
     volumes:

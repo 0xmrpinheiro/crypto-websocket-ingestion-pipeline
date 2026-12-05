@@ -233,6 +233,8 @@ a program starts.
 | `trade_ids_missed_total` | collector | `symbol`, `across_reconnect` | Trade ids in those holes. |
 | `depth_update_gaps_total` | collector | `stream`, `across_reconnect` | Holes in the update ids of an order-book stream: an update whose first id `U` is more than the last id `u` of the update before it plus 1. |
 | `depth_update_ids_missed_total` | collector | `stream`, `across_reconnect` | Update ids in those holes. |
+| `id_resets_total` | collector | `kind` (`trade`, `depth`) | Ids that jumped by more than one billion, forward or back. Not counted as gaps. |
+| `events_not_checked_total` | collector | `kind`, `reason` | Events that were not checked for gaps. `reason` is `unexpected_stream` (a symbol or stream that the collector did not ask for) or `first_id_after_last` (an order-book update whose `U` is larger than its `u`). |
 | `receive_lag_seconds` | collector | `kind` (`trade`, `depth`) | Histogram: from the exchange's event time (`E`) to the moment the collector read the event. |
 | `store_lag_seconds` | processor | `kind` | Histogram: from the exchange's event time to the database commit that stored the event. Events that were already stored are not counted. |
 
@@ -248,6 +250,18 @@ About the gap counters:
   stopped are not counted. To find those, run the gap queries 4 and 5 in
   [`docs/queries.sql`](docs/queries.sql) on the stored rows.
 - An event with an id that was already seen, or an older one, is not a gap.
+- Only the symbols and streams in the settings are checked. The names in the events
+  come from the server; an event for any other name is not checked, so it adds no
+  labels and takes no memory. It counts in `events_not_checked_total` and is logged,
+  and it is still sent to Kafka. So is an order-book update whose first id `U` is
+  larger than its last id `u`.
+- An id that jumps by more than one billion (1,000,000,000), forward or back, is not a
+  gap. Such a jump is most likely a wrong id, or the numbering started again. The
+  collector logs it, counts it in `id_resets_total`, adds nothing to the missed
+  counters, and checks the next ids against the new one. A wrong id followed by the
+  right ones counts two resets. For scale: the busiest rate in the recording in
+  [Disk use](#disk-use-and-kafka-retention) was about 11,700 trades a minute for one
+  symbol, about 17 million trade ids a day.
 - Nothing fetches the missing events.
 
 The lag histograms compare the exchange's clock with this machine's clock, so a
@@ -298,15 +312,28 @@ that is not a number, or a name of more than 200 bytes.
 Live data fills the disk in two places: Kafka keeps every event for a while, and
 PostgreSQL keeps every row until you delete it.
 
-**Kafka** keeps each topic until its events are older than 72 hours or the topic is
-larger than 2 GiB, whichever comes first. Compose sets this on the broker
+**Kafka** deletes old events of a topic once they are older than 72 hours, or once
+the topic is larger than 2 GiB. Compose sets this on the broker
 ([`docker-compose.yml`](docker-compose.yml)); change it with `KAFKA_RETENTION_HOURS`
-and `KAFKA_RETENTION_BYTES` in your shell or `.env` (the size is in bytes, per topic).
-Kafka deletes whole files of 100 MiB, so a topic can hold up to 100 MiB more than the
-limit. With three topics, Kafka needs at most about 7 GB. The processor must store
-events before Kafka deletes them: if PostgreSQL is down for longer than Kafka keeps
-the events, they are lost. The broker reads these settings when it starts, so run
-`docker compose up -d` again after you change them.
+and `KAFKA_RETENTION_BYTES` in your shell or `.env`. The size is in bytes, per
+partition; each topic here has one partition.
+
+Kafka deletes whole segment files, never single events:
+
+- A file is closed when it reaches 100 MiB, or when it is 24 hours old and a new
+  event arrives (Compose sets `KAFKA_LOG_ROLL_HOURS` to 24; Kafka's default is 7
+  days). Kafka never deletes the open file.
+- A closed file is deleted when its newest event is older than 72 hours, or when the
+  partition is over the size limit.
+
+So, unless the size limit comes first, Kafka keeps each event for at least 72 hours,
+and for about 96 hours at most on a topic that gets events all the time. A topic that
+gets no new events at all keeps its last file. A partition can hold up to 100 MiB
+more than the size limit. With three topics, Kafka needs at most about 7 GB.
+
+The processor must store events before Kafka deletes them: if PostgreSQL is down for
+longer than Kafka keeps the events, they are lost. The broker reads these settings
+when it starts, so run `docker compose up -d` again after you change them.
 
 **PostgreSQL** has no limit. To delete rows older than 7 days, for example:
 
@@ -442,8 +469,8 @@ The release workflow publishes the image of your copy under your own account: se
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the image for
 `linux/amd64` and `linux/arm64` and publishes it to the GitHub Container Registry as
-`ghcr.io/<owner>/<repository>` when a tag such as `v0.1.0` is pushed. Nothing else
-starts it. The image holds the collector, the processor and the replay server, and
+`ghcr.io/<owner>/<repository>`, in lower case, when a version tag such as `v0.1.0`
+or `v0.1.0-rc.1` is pushed. Other tags do not start it, and nothing else does. The image holds the collector, the processor and the replay server, and
 its build runs the tests.
 
 There is no release yet. Once there is one, Compose can use it instead of building
