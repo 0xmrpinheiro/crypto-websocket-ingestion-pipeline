@@ -25,11 +25,13 @@ Local WebSocket replay or Binance Spot -> Rust collector -> Kafka -> Rust proces
 - Getting events from Binance into Kafka is best effort. Events can be lost on
   the way, for example while the collector is stopped or reconnecting. See
   [What can be lost](#what-can-be-lost).
+- The collector counts the holes it sees in trade ids and order-book update ids,
+  logs them and shows them in [`/metrics`](#metrics). It never fills them.
 - From Kafka into PostgreSQL it is at least once, and each event is stored once.
 - It does not fetch an order-book snapshot over REST and does not rebuild the
   order book. Order-book rows are deltas. After a gap, nothing catches up.
-- It reads one exchange (Binance Spot) and two streams per symbol (trades and
-  order-book deltas).
+- It reads one exchange (Binance Spot): trades and order-book deltas, for the
+  symbols you choose. See [Streams](#streams).
 - The Compose stack is for development: one Kafka broker, demo passwords, no
   authentication. It is not a production deployment.
 
@@ -66,8 +68,8 @@ times quantity. The second row is an order-book delta, not a full snapshot.
 The exact sample inputs are in [`fixtures/`](fixtures/).
 
 More example queries are in [`docs/queries.sql`](docs/queries.sql): the latest
-trade per symbol, trades per minute, the order-book spread, gaps in trade ids,
-and rows set aside by an upgrade. Each one shows its output for the replay. To
+trade per symbol, trades per minute, the order-book spread, gaps in trade ids
+and in order-book update ids, and rows set aside by an upgrade. Each one shows its output for the replay. To
 run them all:
 
 ```sh
@@ -83,8 +85,8 @@ Run `docker compose logs collector processor` if the rows don't appear. Use
 `docker compose down -v` also deletes the demo's Kafka and PostgreSQL volumes.
 From a shell with Bash, `bash scripts/smoke_test.sh` runs the demo in a separate
 Compose project on other host ports. It also restarts the processor, sends bad
-messages, breaks the database connection and stops the programs, and checks that
-none of these events is lost or stored twice. It cleans up its own containers and
+messages, breaks the database connection, sends 5,000 made-up events and stops the
+programs, and checks that none of these events is lost or stored twice. It cleans up its own containers and
 volumes.
 
 ## Record live data
@@ -179,20 +181,79 @@ Compose defaults to the replay. To use live data every time, copy
 `COLLECTOR__BINANCE_BASE_URL` before starting the stack. See also
 [Record live data](#record-live-data).
 
-- [`config/collector.toml`](config/collector.toml): symbols, Kafka topics and
-  brokers, WebSocket URL, reconnect backoff, and metrics port.
+- [`config/collector.toml`](config/collector.toml): symbols, streams, Kafka topics
+  and brokers, WebSocket URL, reconnect backoff, and metrics port.
 - [`config/processor.toml`](config/processor.toml): Kafka brokers and topics,
   PostgreSQL URL, batch size, and metrics port.
 - Environment variables override the files: `COLLECTOR__` or `PROCESSOR__` plus the
-  setting name. Use comma-separated values for broker and symbol lists.
+  setting name. Use comma-separated values for the broker, symbol and stream lists.
 - Compose passes these variables on from your shell or `.env`, except
   `METRICS_PORT` and `TLS_CA_FILE`. Change the port on your machine with
   `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `COLLECTOR_HOST_PORT` or
   `PROCESSOR_HOST_PORT`.
 - `COLLECTOR__TLS_CA_FILE` names a PEM file with extra certificates to trust.
 
+### Streams
+
+`symbols` and `streams` decide what the collector reads. It reads every stream
+kind for every symbol, on one connection. The kinds are:
+
+| Kind          | Binance stream             | Goes to                                    |
+|---------------|----------------------------|--------------------------------------------|
+| `trade`       | `<symbol>@trade`           | `crypto.trades`, table `trades`            |
+| `depth`       | `<symbol>@depth`, each 1 s | `crypto.order_books`, table `order_books`  |
+| `depth@100ms` | `<symbol>@depth@100ms`     | `crypto.order_books`, table `order_books`  |
+
+The default is `depth@100ms` and `trade`. For example, trades only, for three
+symbols:
+
+```sh
+COLLECTOR__SYMBOLS=btcusdt,ethusdt,solusdt COLLECTOR__STREAMS=trade docker compose up -d --no-build
+```
+
+Names are trimmed and lowercased, and a repeated name is read once. The collector
+does not start, and says why, when a list is empty, a kind is not one of the three
+above, or symbols times kinds is more than 1024 (the most that Binance takes on one
+connection). Other kinds, such as `aggTrade` or `kline_1m`, have other fields and
+would need new types in [`crates/shared/src/types.rs`](crates/shared/src/types.rs).
+
+### Metrics
+
 Prometheus-format metrics are served on `http://localhost:9090/metrics`
-(collector) and `http://localhost:9091/metrics` (processor).
+(collector) and `http://localhost:9091/metrics` (processor). They start from 0 when
+a program starts.
+
+| Metric | Program | Labels | What it counts |
+|--------|---------|--------|----------------|
+| `messages_processed_total` | collector | | Events read from the WebSocket and handed to Kafka. An event that Kafka has already confirmed is not counted again. |
+| `messages_processed_total` | processor | | Messages read from Kafka that could be decoded. |
+| `errors_total` | both | | Errors of any kind, for example an event that Kafka did not take, a message sent to `crypto.dlq`, a failed batch. |
+| `reconnect_count` | both | | Times the collector lost its WebSocket connection and tried again. Always 0 in the processor. |
+| `trade_id_gaps_total` | collector | `symbol`, `across_reconnect` | Holes in the trade ids of a symbol. |
+| `trade_ids_missed_total` | collector | `symbol`, `across_reconnect` | Trade ids in those holes. |
+| `depth_update_gaps_total` | collector | `stream`, `across_reconnect` | Holes in the update ids of an order-book stream: an update whose first id `U` is more than the last id `u` of the update before it plus 1. |
+| `depth_update_ids_missed_total` | collector | `stream`, `across_reconnect` | Update ids in those holes. |
+| `receive_lag_seconds` | collector | `kind` (`trade`, `depth`) | Histogram: from the exchange's event time (`E`) to the moment the collector read the event. |
+| `store_lag_seconds` | processor | `kind` | Histogram: from the exchange's event time to the database commit that stored the event. Events that were already stored are not counted. |
+
+About the gap counters:
+
+- Each gap is also logged once, for example
+  `Gap in trades of BTCUSDT after a reconnect: 3 trade ids missing, 7 to 9`.
+- `across_reconnect="true"` means the hole lies between two connections: the
+  events were sent while the collector was reconnecting. `"false"` means they went
+  missing on an open connection.
+- The collector remembers the last id per symbol and stream only while it runs.
+  The first event after a start is never a gap, so holes while the collector was
+  stopped are not counted. To find those, run the gap queries 4 and 5 in
+  [`docs/queries.sql`](docs/queries.sql) on the stored rows.
+- An event with an id that was already seen, or an older one, is not a gap.
+- Nothing fetches the missing events.
+
+The lag histograms compare the exchange's clock with this machine's clock, so a
+clock that is off makes them wrong by the same amount. A lag below 0 counts as 0.
+The buckets go from 5 ms to 1 hour. In Prometheus, for example:
+`histogram_quantile(0.99, rate(receive_lag_seconds_bucket[5m]))`.
 
 The processor's `/health` answers with status 503 when a message that it has read has
 waited more than 60 seconds to be stored. It does not notice that Kafka is down, and it
@@ -227,9 +288,173 @@ that is not a number, or a name of more than 200 bytes.
 - The `error` header says why. The `source` header says where the message came from:
   topic/partition/offset.
 - A message that is too large for the topic is cut to its first 1000 bytes. The whole
-  message stays at its `source` for as long as Kafka keeps it. The topic must accept
+  message stays at its `source` for as long as Kafka keeps it (see
+  [Disk use and Kafka retention](#disk-use-and-kafka-retention)). The topic must accept
   messages of 4 KB, or the processor waits until it does.
 - The same message can appear more than once, with the same `source`.
+
+## Disk use and Kafka retention
+
+Live data fills the disk in two places: Kafka keeps every event for a while, and
+PostgreSQL keeps every row until you delete it.
+
+**Kafka** keeps each topic until its events are older than 72 hours or the topic is
+larger than 2 GiB, whichever comes first. Compose sets this on the broker
+([`docker-compose.yml`](docker-compose.yml)); change it with `KAFKA_RETENTION_HOURS`
+and `KAFKA_RETENTION_BYTES` in your shell or `.env` (the size is in bytes, per topic).
+Kafka deletes whole files of 100 MiB, so a topic can hold up to 100 MiB more than the
+limit. With three topics, Kafka needs at most about 7 GB. The processor must store
+events before Kafka deletes them: if PostgreSQL is down for longer than Kafka keeps
+the events, they are lost. The broker reads these settings when it starts, so run
+`docker compose up -d` again after you change them.
+
+**PostgreSQL** has no limit. To delete rows older than 7 days, for example:
+
+```sh
+docker compose exec -T postgres psql -U postgres -d crypto -c "DELETE FROM trades WHERE event_time < now() - interval '7 days'"
+docker compose exec -T postgres psql -U postgres -d crypto -c "DELETE FROM order_books WHERE event_time < now() - interval '7 days'"
+```
+
+PostgreSQL reuses the freed space for new rows; the files on disk mostly stay as
+large as they were. It also keeps up to about 1 GB of write-ahead log
+(`max_wal_size`), which the numbers below leave out.
+
+**How much, measured.** One live recording of 9 minutes (the commands of
+[Record live data](#record-live-data), on Saturday 5 December 2026 from 15:45 UTC,
+BTCUSDT and ETHUSDT, default streams). Between the first and the ninth minute
+(482 seconds), the sizes grew by:
+
+| Where | Per second | Per day, extrapolated |
+|-------|-----------:|----------------------:|
+| Kafka, `crypto.trades` | 9.8 KB | 0.85 GB |
+| Kafka, `crypto.order_books` | 29.1 KB | 2.5 GB |
+| PostgreSQL, `trades` with indexes | 56.6 KB | 4.9 GB |
+| PostgreSQL, `order_books` with indexes | 35.6 KB | 3.1 GB |
+| **All** | **131 KB** | **11.3 GB** |
+
+In that time 221 trades and 20 order-book updates arrived per second. A stored trade
+took about 256 bytes and an order-book update about 1,780 bytes. In Kafka, the
+collector compresses messages, so a trade took 44 bytes there.
+
+These numbers are an extrapolation from 8 minutes. Trades depend on the market: in
+this recording, the trades per minute of one symbol went from about 3,500 to 11,700.
+Order-book updates come 10 times a second per symbol whatever the market does, but
+their size varies. So, as a rough guide only: about 4 GB a day per symbol in
+PostgreSQL. At these rates, `crypto.order_books` would reach the 2 GiB limit after
+about 20 hours and `crypto.trades` after about 2.5 days, so Kafka would hold less
+than 72 hours of events.
+
+In the same recording, the collector counted no gaps, and `docs/queries.sql` found
+none in the stored rows. The lag histograms put 95% of the trades and 98% of the
+order-book updates between 1 and 2.5 seconds, both on arrival and when stored, and
+all of them under 5 seconds. The means were 1.7 to 1.9 seconds. No event had a lag
+under 1 second. This machine's clock was not synchronized with a time server at the
+time, so these lags include an unknown difference between its clock and Binance's.
+
+## Volume test with made-up events
+
+The replay server can send made-up events instead of the two fixtures. They look
+like Binance trades and order-book updates (three in four are trades), but prices
+and quantities are random. Trade ids and update ids have no gaps. The same seed
+gives the same events; only the event times are the time of sending. Each new
+connection gets the same events again from the start.
+
+| Variable         | Default                 | Meaning |
+|------------------|-------------------------|---------|
+| `REPLAY_EVENTS`  | `0`                     | How many made-up events to send. `0` sends the two fixtures. |
+| `REPLAY_RATE`    | `0`                     | Events per second. `0` sends as fast as it can. |
+| `REPLAY_SEED`    | `1`                     | Seed of the random numbers. |
+| `REPLAY_SYMBOLS` | `synthausdt,synthbusdt` | Comma-separated symbols. |
+
+The smoke test has a stage for this. It starts its own Compose project, sends the
+events, waits until every one is stored, checks that no gap was counted, and prints
+the rows per second and the mean lag:
+
+```sh
+SMOKE_STAGES=synthetic SYNTHETIC_EVENTS=200000 SYNTHETIC_RATE=0 bash scripts/smoke_test.sh
+```
+
+One run of that command, on one machine (AMD Ryzen 7 3800X with 8 cores, 32 GB,
+Windows 11, Docker Desktop with 16 CPUs and 15.6 GB for Docker), all default
+settings:
+
+```text
+== 200000 made-up events (rate 0/s, 0 = no limit) are all stored, without gaps
+  replayed fixture rows stored first: 5s
+  all events stored: 91s
+  200000 rows, 89.6 s from the first to the last batch: 2232 rows per second
+  mean receive lag: 0.081 s, mean store lag: 44.766 s
+Replay: sent 200000 events in 5.1 s, 39422 per second
+```
+
+So the whole pipeline stored about 2,200 events per second. The processor is the
+slow part: it stores batches of 100 rows (`PROCESSOR__BATCH_SIZE`), one insert per
+row, and the events waited in Kafka (hence the mean store lag of 45 s). This is one
+run; other machines and other runs give other numbers. To use the made-up events in
+the demo stack instead:
+
+```sh
+REPLAY_EVENTS=100000 REPLAY_RATE=1000 docker compose up -d --no-build
+```
+
+## Use this as a template
+
+The parts that make the pipeline at least once from Kafka to PostgreSQL work for
+any feed. Keep them when you change the rest:
+
+- The processor commits Kafka offsets only after the database transaction is
+  committed ([`crates/processor/src/processor.rs`](crates/processor/src/processor.rs)).
+- Each table has a unique index on a key that the source gives each event, and every
+  insert uses `ON CONFLICT DO NOTHING`
+  ([`crates/processor/src/store.rs`](crates/processor/src/store.rs)). Reading a
+  message twice then stores it once.
+- Rows that the database refuses go to the DLQ topic; every other error keeps the
+  batch and tries again.
+
+To make it your own:
+
+1. Copy the repository (with GitHub's "Use this template" button if the owner
+   has turned it on, or clone it and push it to a new repository).
+2. Names: the crate names in `crates/*/Cargo.toml`, the topics in
+   [`config/`](config/) and [`scripts/create_topics.sh`](scripts/create_topics.sh),
+   the consumer group `crypto-processor` in `processor.rs`, and the image name
+   (`PIPELINE_IMAGE`) in [`docker-compose.yml`](docker-compose.yml).
+3. Another feed: the message types in
+   [`crates/shared/src/types.rs`](crates/shared/src/types.rs), the stream names in
+   `stream_names` in [`crates/collector/src/collector.rs`](crates/collector/src/collector.rs),
+   and the gap rules in [`crates/collector/src/continuity.rs`](crates/collector/src/continuity.rs).
+   Change [`fixtures/`](fixtures/) and the made-up events in
+   [`crates/collector/src/synthetic.rs`](crates/collector/src/synthetic.rs) to the new
+   shape, so that the replay and the volume test still work.
+4. Other tables or columns: add a new file to [`migrations/`](migrations/). Never
+   change a file that a database has already run: the processor checks them and
+   refuses to start. Then change the insert in `store.rs` and the checks in
+   [`crates/processor/src/batch.rs`](crates/processor/src/batch.rs).
+5. Check your change with `cargo test`, the smoke test and the volume test. The
+   smoke test checks the rows of the bundled fixtures and the made-up symbols by
+   name: change those checks in [`scripts/smoke_test.sh`](scripts/smoke_test.sh)
+   along with the data.
+
+The release workflow publishes the image of your copy under your own account: see
+[Prebuilt image](#prebuilt-image).
+
+## Prebuilt image
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds the image for
+`linux/amd64` and `linux/arm64` and publishes it to the GitHub Container Registry as
+`ghcr.io/<owner>/<repository>` when a tag such as `v0.1.0` is pushed. Nothing else
+starts it. The image holds the collector, the processor and the replay server, and
+its build runs the tests.
+
+There is no release yet. Once there is one, Compose can use it instead of building
+(the version is an example):
+
+```sh
+PIPELINE_IMAGE=ghcr.io/0xmrpinheiro/crypto-websocket-ingestion-pipeline:0.1.0 docker compose up -d --no-build
+```
+
+After the first release, check the package's visibility in its settings on GitHub:
+others can pull it only when it is public.
 
 ## Upgrading from an earlier version
 

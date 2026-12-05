@@ -18,6 +18,8 @@ All notable changes to this project are listed here. The format follows
 
 ### Changed
 
+- Trade messages in Kafka carry the exchange's event time in a new field
+  `event_time`. Messages without it are still read.
 - The project is licensed under MIT or Apache-2.0, at your option. Before, it was
   MIT only.
 - Each event is stored once. Two trades are the same when symbol and trade id match;
@@ -49,6 +51,25 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
+- The collector counts holes in trade ids (per symbol) and in order-book update ids
+  (per stream), also across reconnects, and logs each one. They are shown in
+  `/metrics` as `trade_id_gaps_total`, `trade_ids_missed_total`,
+  `depth_update_gaps_total` and `depth_update_ids_missed_total`. Nothing fills them.
+- Lag histograms: `receive_lag_seconds` (collector, exchange event time to receipt)
+  and `store_lag_seconds` (processor, exchange event time to database commit).
+- The setting `streams` (`COLLECTOR__STREAMS`) chooses the stream kinds read for
+  each symbol: `trade`, `depth`, `depth@100ms`. Wrong values stop the collector with
+  a clear message.
+- The replay server can send made-up events: `REPLAY_EVENTS`, `REPLAY_RATE`,
+  `REPLAY_SEED`, `REPLAY_SYMBOLS`. The same seed gives the same events. The smoke
+  test has a stage for them, and the README has one measured throughput figure.
+- Kafka retention is set in Compose (72 hours or 2 GiB per topic, whichever comes
+  first) and can be changed with `KAFKA_RETENTION_HOURS` and `KAFKA_RETENTION_BYTES`.
+  The README gives the disk use measured in one live recording.
+- A release workflow publishes the image to the GitHub Container Registry for
+  amd64 and arm64 when a `v*` tag is pushed.
+- `docs/queries.sql`: a query for gaps in order-book update ids.
+- README: use this as a template, the list of metrics, disk use, the volume test.
 - README: how to upgrade from an earlier version, with backup and restore commands.
 - README: what can be lost, supported platforms, what this is and is not, and how
   to record live data.
