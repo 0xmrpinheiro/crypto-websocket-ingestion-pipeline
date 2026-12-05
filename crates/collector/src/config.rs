@@ -12,6 +12,9 @@ pub struct CollectorConfig {
     pub kafka_topic_trades: String,
     pub binance_base_url: String,
     pub symbols: Vec<String>,
+    /// Stream kinds read for every symbol: `trade`, `depth` or `depth@100ms`.
+    #[serde(default = "default_streams")]
+    pub streams: Vec<String>,
     pub reconnect_base_delay_ms: u64,
     pub reconnect_max_delay_ms: u64,
     /// A connection on which nothing arrives for this long is replaced.
@@ -22,6 +25,10 @@ pub struct CollectorConfig {
     /// PEM file with extra certificates to trust for `wss://`. Optional.
     #[serde(default)]
     pub tls_ca_file: Option<PathBuf>,
+}
+
+fn default_streams() -> Vec<String> {
+    vec!["depth@100ms".to_string(), "trade".to_string()]
 }
 
 fn default_stale_after_ms() -> u64 {
@@ -38,6 +45,7 @@ impl CollectorConfig {
                     .list_separator(",")
                     .with_list_parse_key("kafka_brokers")
                     .with_list_parse_key("symbols")
+                    .with_list_parse_key("streams")
                     .try_parsing(true),
             )
             .build()?;
@@ -75,6 +83,7 @@ mod tests {
     fn rejects_settings_that_never_work() {
         let good = CollectorConfig::from_file("../../config/collector.toml").unwrap();
         assert!(good.check().is_ok());
+        assert_eq!(good.streams, default_streams());
         for bad in [
             CollectorConfig { reconnect_base_delay_ms: 0, ..good.clone() },
             CollectorConfig { reconnect_max_delay_ms: 0, ..good.clone() },

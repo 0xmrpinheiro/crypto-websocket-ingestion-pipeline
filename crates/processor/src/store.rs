@@ -39,13 +39,18 @@ pub struct Written {
     pub order_books: u64,
     /// Index and error of each message that PostgreSQL cannot store.
     pub rejected: Vec<(usize, String)>,
+    /// Index of each message that was stored now, and not before.
+    pub stored: Vec<usize>,
 }
 
 impl Written {
-    fn add(&mut self, message: &NormalizedMessage, rows: u64) {
+    fn add(&mut self, index: usize, message: &NormalizedMessage, rows: u64) {
         match message {
             NormalizedMessage::Trade(_) => self.trades += rows,
             NormalizedMessage::OrderBook(_) => self.order_books += rows,
+        }
+        if rows > 0 {
+            self.stored.push(index);
         }
     }
 }
@@ -72,8 +77,8 @@ async fn write_together(
 ) -> sqlx::Result<Written> {
     let mut written = Written::default();
     let mut tx = in_time(connection.begin()).await?;
-    for message in messages {
-        written.add(message, insert(&mut tx, message).await?);
+    for (index, message) in messages.iter().enumerate() {
+        written.add(index, message, insert(&mut tx, message).await?);
     }
     in_time(tx.commit()).await?;
     Ok(written)
@@ -91,7 +96,7 @@ async fn write_one_by_one(
         match insert(&mut savepoint, message).await {
             Ok(rows) => {
                 in_time(savepoint.commit()).await?;
-                written.add(message, rows);
+                written.add(index, message, rows);
             }
             Err(error) if is_bad_row(&error) => {
                 in_time(savepoint.rollback()).await?;

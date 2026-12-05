@@ -34,6 +34,7 @@ pub fn trade(symbol: &str, trade_id: u64) -> NormalizedMessage {
         quantity: "0.001".to_string(),
         timestamp: 1760000000000,
         is_buyer_maker: true,
+        event_time: None,
     })
 }
 

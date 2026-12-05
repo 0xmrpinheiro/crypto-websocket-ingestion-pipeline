@@ -1,7 +1,9 @@
 mod collector;
 mod config;
 mod connection;
+pub mod continuity;
 mod publisher;
+pub mod synthetic;
 mod tls;
 
 pub use collector::Collector;

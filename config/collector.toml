@@ -3,6 +3,8 @@ kafka_topic_order_books = "crypto.order_books"
 kafka_topic_trades = "crypto.trades"
 binance_base_url = "wss://stream.binance.com:443"
 symbols = ["btcusdt", "ethusdt"]
+# Read for every symbol: "trade", "depth" (every second) or "depth@100ms".
+streams = ["depth@100ms", "trade"]
 reconnect_base_delay_ms = 1000
 reconnect_max_delay_ms = 30000
 stale_after_ms = 60000

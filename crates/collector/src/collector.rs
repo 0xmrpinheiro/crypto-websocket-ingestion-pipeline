@@ -1,12 +1,14 @@
 use crate::config::CollectorConfig;
 use crate::connection::ConnectionManager;
+use crate::continuity::{Continuity, Finding, Gap, Reset, SkipReason, Skipped};
 use crate::publisher::Publisher;
 use crate::tls::client_config;
 use anyhow::Context;
-use crypto_shared::{Metrics, NormalizedMessage};
+use crypto_shared::{lag_seconds, Metrics, NormalizedMessage};
 use futures::{stream::StreamExt, SinkExt};
-use std::sync::Arc;
-use std::time::Duration;
+use prometheus::{HistogramVec, IntCounterVec};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -17,12 +19,101 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
 /// After a connection that worked for this long, the next delay is short again.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
+/// Stream kinds whose events the shared types can read.
+const STREAM_KINDS: [&str; 3] = ["trade", "depth", "depth@100ms"];
+/// Binance takes at most this many streams on one connection.
+const MAX_STREAMS: usize = 1024;
+
+/// What the collector measures beyond the shared counters.
+struct StreamMetrics {
+    trade_gaps: IntCounterVec,
+    trade_ids_missed: IntCounterVec,
+    depth_gaps: IntCounterVec,
+    depth_ids_missed: IntCounterVec,
+    not_checked: IntCounterVec,
+    id_resets: IntCounterVec,
+    receive_lag: HistogramVec,
+}
+
+impl StreamMetrics {
+    fn new(metrics: &Metrics, streams: &[String]) -> anyhow::Result<Self> {
+        let labels = |key| [key, "across_reconnect"];
+        let this = Self {
+            trade_gaps: metrics.counter_vec(
+                "trade_id_gaps_total",
+                "Holes in the trade ids of a symbol",
+                &labels("symbol"),
+            )?,
+            trade_ids_missed: metrics.counter_vec(
+                "trade_ids_missed_total",
+                "Trade ids that never arrived",
+                &labels("symbol"),
+            )?,
+            depth_gaps: metrics.counter_vec(
+                "depth_update_gaps_total",
+                "Holes in the update ids of an order-book stream",
+                &labels("stream"),
+            )?,
+            depth_ids_missed: metrics.counter_vec(
+                "depth_update_ids_missed_total",
+                "Order-book update ids that never arrived",
+                &labels("stream"),
+            )?,
+            not_checked: metrics.counter_vec(
+                "events_not_checked_total",
+                "Events that were not checked for gaps",
+                &["kind", "reason"],
+            )?,
+            id_resets: metrics.counter_vec(
+                "id_resets_total",
+                "Ids that jumped too far to be a gap; checks go on from the new id",
+                &["kind"],
+            )?,
+            receive_lag: metrics.lag_histogram(
+                "receive_lag_seconds",
+                "Seconds from the exchange's event time to receiving the event",
+            )?,
+        };
+        // Show zeros for the streams that are read, before anything happens.
+        for kind in ["trade", "depth"] {
+            this.id_resets.with_label_values(&[kind]);
+            for reason in SkipReason::ALL {
+                this.not_checked.with_label_values(&[kind, reason.label()]);
+            }
+        }
+        for stream in streams {
+            for across in ["false", "true"] {
+                if let Some(symbol) = stream.strip_suffix("@trade") {
+                    let symbol = symbol.to_uppercase();
+                    this.trade_gaps.with_label_values(&[&symbol, across]);
+                    this.trade_ids_missed.with_label_values(&[&symbol, across]);
+                } else {
+                    this.depth_gaps.with_label_values(&[stream, across]);
+                    this.depth_ids_missed.with_label_values(&[stream, across]);
+                }
+            }
+        }
+        Ok(this)
+    }
+
+    fn count(&self, gap: &Gap) {
+        let labels = [gap.key.as_str(), if gap.across_reconnect { "true" } else { "false" }];
+        let (gaps, missed) = match gap.kind {
+            "trade" => (&self.trade_gaps, &self.trade_ids_missed),
+            _ => (&self.depth_gaps, &self.depth_ids_missed),
+        };
+        gaps.with_label_values(&labels).inc();
+        missed.with_label_values(&labels).inc_by(gap.missing());
+    }
+}
 
 pub struct Collector {
     config: CollectorConfig,
     connection_manager: ConnectionManager,
     publisher: Publisher,
     metrics: Metrics,
+    stream_metrics: StreamMetrics,
+    continuity: Mutex<Continuity>,
     tls: Arc<rustls::ClientConfig>,
     ws_url: String,
 }
@@ -34,11 +125,22 @@ impl Collector {
         metrics: Metrics,
     ) -> anyhow::Result<Self> {
         config.check()?;
-        let ws_url = combined_stream_url(&config.binance_base_url, &config.symbols)?;
+        let streams = stream_names(&config.symbols, &config.streams)?;
+        let ws_url = combined_stream_url(&config.binance_base_url, &streams)?;
         let publisher = Publisher::new(&config.kafka_brokers.join(","), metrics.clone())?;
         let tls = Arc::new(client_config(config.tls_ca_file.as_deref())?);
+        let stream_metrics = StreamMetrics::new(&metrics, &streams)?;
 
-        Ok(Self { config, connection_manager, publisher, metrics, tls, ws_url })
+        Ok(Self {
+            config,
+            connection_manager,
+            publisher,
+            metrics,
+            stream_metrics,
+            continuity: Mutex::new(Continuity::new(&streams)),
+            tls,
+            ws_url,
+        })
     }
 
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
@@ -68,6 +170,7 @@ impl Collector {
         let connect = connect_async_tls_with_config(&self.ws_url, None, false, Some(connector));
         let (ws_stream, _) = timeout(stale_after, connect).await.context("connecting")??;
         info!("WebSocket connection established");
+        self.continuity.lock().expect("not poisoned").new_connection();
 
         let (mut write, mut read) = ws_stream.split();
         let mut received = 0u64;
@@ -111,6 +214,15 @@ impl Collector {
         match serde_json::from_str::<crypto_shared::BinanceStreamEvent>(text) {
             Ok(event) => {
                 let msg = NormalizedMessage::from(event);
+                let lag = lag_seconds(msg.event_time(), SystemTime::now());
+                self.stream_metrics.receive_lag.with_label_values(&[msg.kind()]).observe(lag);
+                let finding = self.continuity.lock().expect("not poisoned").check(&msg);
+                match finding {
+                    Some(Finding::Gap(gap)) => self.report(&gap),
+                    Some(Finding::Reset(reset)) => self.report_reset(&reset),
+                    Some(Finding::Skipped(skipped)) => self.report_skipped(&skipped),
+                    None => {}
+                }
                 if self.publisher.confirmed(&msg.id()) {
                     return None;
                 }
@@ -123,6 +235,51 @@ impl Collector {
                 warn!("Failed to parse message: {}", e);
                 self.metrics.increment_errors();
                 None
+            }
+        }
+    }
+
+    /// Gaps are counted and logged. Nothing fetches the missing events.
+    fn report(&self, gap: &Gap) {
+        self.stream_metrics.count(gap);
+        let (what, ids) = match gap.kind {
+            "trade" => ("trades", "trade ids"),
+            _ => ("order-book updates", "update ids"),
+        };
+        let when = if gap.across_reconnect { " after a reconnect" } else { "" };
+        warn!(
+            "Gap in {what} of {}{when}: {} {ids} missing, {} to {}",
+            gap.key,
+            gap.missing(),
+            gap.expected,
+            gap.received - 1
+        );
+    }
+
+    fn report_reset(&self, reset: &Reset) {
+        self.stream_metrics.id_resets.with_label_values(&[reset.kind]).inc();
+        let ids = if reset.kind == "trade" { "Trade ids" } else { "Update ids" };
+        warn!(
+            "{ids} of {} jumped from {} to {}, too far for a gap: checks go on from {}",
+            reset.key, reset.previous, reset.received, reset.received
+        );
+    }
+
+    /// The event is still sent to Kafka.
+    fn report_skipped(&self, skipped: &Skipped) {
+        let labels = [skipped.kind, skipped.reason.label()];
+        self.stream_metrics.not_checked.with_label_values(&labels).inc();
+        // The name comes from the server: keep the log line short.
+        let name: String = skipped.key.chars().take(64).collect();
+        match skipped.reason {
+            SkipReason::UnexpectedStream => {
+                warn!(
+                    "Not checked for gaps: {} event for {name:?}, which was not asked for",
+                    skipped.kind
+                )
+            }
+            SkipReason::FirstIdAfterLast => {
+                warn!("Not checked for gaps: order-book update of {name:?} whose first id is after its last")
             }
         }
     }
@@ -162,28 +319,62 @@ impl Collector {
     }
 }
 
-fn combined_stream_url(base_url: &str, symbols: &[String]) -> anyhow::Result<String> {
+/// The stream names for every symbol and kind, such as `btcusdt@trade`. Names are
+/// trimmed and lowercased; repeated ones are dropped.
+fn stream_names(symbols: &[String], kinds: &[String]) -> anyhow::Result<Vec<String>> {
+    let symbols = clean_list("symbols", symbols, |name| {
+        anyhow::ensure!(
+            name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)),
+            "symbols must be names such as btcusdt, not {name:?}"
+        );
+        Ok(())
+    })?;
+    let kinds = clean_list("streams", kinds, |kind| {
+        anyhow::ensure!(
+            STREAM_KINDS.contains(&kind),
+            "streams can be {}, not {kind:?}",
+            STREAM_KINDS.join(", ")
+        );
+        Ok(())
+    })?;
+
+    let names: Vec<String> = symbols
+        .iter()
+        .flat_map(|symbol| kinds.iter().map(move |kind| format!("{symbol}@{kind}")))
+        .collect();
+    anyhow::ensure!(
+        names.len() <= MAX_STREAMS,
+        "{} symbols times {} streams is {} streams, more than the {MAX_STREAMS} that one connection takes",
+        symbols.len(),
+        kinds.len(),
+        names.len()
+    );
+    Ok(names)
+}
+
+fn clean_list(
+    setting: &str,
+    values: &[String],
+    check: impl Fn(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<String>> {
+    let mut clean: Vec<String> = Vec::new();
+    for value in values {
+        let value = value.trim().to_lowercase();
+        anyhow::ensure!(!value.is_empty(), "empty entry in {setting}");
+        check(&value)?;
+        if !clean.contains(&value) {
+            clean.push(value);
+        }
+    }
+    anyhow::ensure!(!clean.is_empty(), "{setting} is empty");
+    Ok(clean)
+}
+
+fn combined_stream_url(base_url: &str, streams: &[String]) -> anyhow::Result<String> {
     anyhow::ensure!(
         is_websocket_url(base_url),
         "binance_base_url must be ws://host or wss://host, not {base_url:?}"
     );
-
-    let mut names: Vec<String> = Vec::new();
-    for symbol in symbols {
-        let name = symbol.trim().to_lowercase();
-        anyhow::ensure!(!name.is_empty(), "empty entry in symbols");
-        anyhow::ensure!(
-            name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)),
-            "symbols must be names such as btcusdt, not {symbol:?}"
-        );
-        if !names.contains(&name) {
-            names.push(name);
-        }
-    }
-    anyhow::ensure!(!names.is_empty(), "symbols is empty");
-
-    let streams: Vec<String> =
-        names.iter().map(|name| format!("{name}@depth@100ms/{name}@trade")).collect();
     Ok(format!("{}/stream?streams={}", base_url.trim_end_matches('/'), streams.join("/")))
 }
 
@@ -204,9 +395,16 @@ fn is_websocket_url(url: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn list(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn url_for(symbols: &[&str], kinds: &[&str]) -> anyhow::Result<String> {
+        combined_stream_url("wss://example/", &stream_names(&list(symbols), &list(kinds))?)
+    }
+
     fn url(symbols: &[&str]) -> anyhow::Result<String> {
-        let symbols: Vec<String> = symbols.iter().map(|s| s.to_string()).collect();
-        combined_stream_url("wss://example/", &symbols)
+        url_for(symbols, &["depth@100ms", "trade"])
     }
 
     #[test]
@@ -228,8 +426,41 @@ mod tests {
     fn rejects_symbols_that_would_break_the_url() {
         for symbol in ["btc usdt", "btc/usdt", "btcusdt?x", "btcusdt ethusdt", "btc\tusdt"] {
             let error = url(&[symbol]).unwrap_err().to_string();
-            assert!(error.contains(&format!("{symbol:?}")), "{error}");
+            let name = symbol.trim().to_lowercase();
+            assert!(error.contains(&format!("{name:?}")), "{error}");
         }
+    }
+
+    #[test]
+    fn builds_the_url_from_the_stream_list() {
+        assert_eq!(
+            url_for(&["btcusdt", "ethusdt"], &["trade"]).unwrap(),
+            "wss://example/stream?streams=btcusdt@trade/ethusdt@trade"
+        );
+        assert_eq!(
+            url_for(&["btcusdt"], &[" Trade ", "depth", "depth@100ms", "trade"]).unwrap(),
+            "wss://example/stream?streams=btcusdt@trade/btcusdt@depth/btcusdt@depth@100ms"
+        );
+    }
+
+    #[test]
+    fn rejects_stream_kinds_it_cannot_read() {
+        for kind in ["aggTrade", "depth5", "depth@1000ms", "kline_1m", "ticker", "trade/x"] {
+            let error = url_for(&["btcusdt"], &[kind]).unwrap_err().to_string();
+            assert!(error.starts_with("streams can be trade, depth, depth@100ms, not"), "{error}");
+        }
+        assert_eq!(url_for(&["btcusdt"], &[]).unwrap_err().to_string(), "streams is empty");
+        let error = url_for(&["btcusdt"], &["trade", ""]).unwrap_err().to_string();
+        assert_eq!(error, "empty entry in streams");
+    }
+
+    #[test]
+    fn rejects_more_streams_than_one_connection_takes() {
+        let symbols: Vec<String> = (0..513).map(|n| format!("s{n}")).collect();
+        let symbols: Vec<&str> = symbols.iter().map(String::as_str).collect();
+        assert!(url_for(&symbols[..512], &["trade", "depth"]).is_ok());
+        let error = url_for(&symbols, &["trade", "depth"]).unwrap_err().to_string();
+        assert!(error.starts_with("513 symbols times 2 streams is 1026 streams"), "{error}");
     }
 
     #[test]
@@ -245,11 +476,11 @@ mod tests {
             "ws://example#x",
             "ws:///stream",
         ] {
-            let error = combined_stream_url(base, &["btcusdt".to_string()]).unwrap_err();
+            let error = combined_stream_url(base, &list(&["btcusdt@trade"])).unwrap_err();
             assert!(error.to_string().starts_with("binance_base_url must be"), "{error}");
         }
         for base in ["ws://localhost:8080", "wss://example/path", "ws://[::1]:80", "ws://[::1]"] {
-            assert!(combined_stream_url(base, &["btcusdt".to_string()]).is_ok(), "{base}");
+            assert!(combined_stream_url(base, &list(&["btcusdt@trade"])).is_ok(), "{base}");
         }
     }
 }

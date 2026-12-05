@@ -26,8 +26,13 @@ pub struct Trade {
     pub trade_id: u64,
     pub price: String,
     pub quantity: String,
+    /// Trade time in milliseconds (Binance `T`).
     pub timestamp: i64,
     pub is_buyer_maker: bool,
+    /// When the exchange sent the event, in milliseconds (Binance `E`). Missing in
+    /// messages from earlier versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_time: Option<i64>,
 }
 
 /// An enum representing all normalized message types in the pipeline.
@@ -56,6 +61,23 @@ impl NormalizedMessage {
         match self {
             NormalizedMessage::OrderBook(ob) => ob.timestamp,
             NormalizedMessage::Trade(t) => t.timestamp,
+        }
+    }
+
+    /// When the exchange sent the event, in milliseconds. For a trade from an earlier
+    /// version without that field, the trade time.
+    pub fn event_time(&self) -> i64 {
+        match self {
+            NormalizedMessage::OrderBook(ob) => ob.timestamp,
+            NormalizedMessage::Trade(t) => t.event_time.unwrap_or(t.timestamp),
+        }
+    }
+
+    /// `trade` or `depth`, the label of the lag metrics.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            NormalizedMessage::OrderBook(_) => "depth",
+            NormalizedMessage::Trade(_) => "trade",
         }
     }
 
@@ -146,6 +168,7 @@ impl From<BinanceTrade> for Trade {
             quantity: trade.q,
             timestamp: trade.T,
             is_buyer_maker: trade.m,
+            event_time: Some(trade.E),
         }
     }
 }
@@ -199,7 +222,26 @@ mod tests {
                 panic!("expected a trade");
             };
             assert_eq!((trade.timestamp, trade.is_buyer_maker), (100, maker));
+            assert_eq!(trade.event_time, Some(200));
         }
+    }
+
+    #[test]
+    fn event_time_is_the_exchange_send_time() {
+        let message = trade_event(1, true);
+        assert_eq!((message.event_time(), message.kind()), (200, "trade"));
+
+        // A message written by an earlier version has no event time.
+        let json = serde_json::to_string(&message).unwrap();
+        assert!(json.contains(r#""event_time":200"#), "{json}");
+        let old: NormalizedMessage =
+            serde_json::from_str(&json.replace(r#","event_time":200"#, "")).unwrap();
+        assert_eq!(old.event_time(), 100);
+
+        let depth = include_str!("../../../fixtures/binance-depth.json");
+        let depth: NormalizedMessage =
+            serde_json::from_str::<BinanceStreamEvent>(depth).unwrap().into();
+        assert_eq!((depth.event_time(), depth.kind()), (depth.timestamp(), "depth"));
     }
 
     #[test]

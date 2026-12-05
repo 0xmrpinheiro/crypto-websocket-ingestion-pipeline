@@ -2,7 +2,8 @@ use crate::batch::{shorten, Batch, Entry};
 use crate::config::ProcessorConfig;
 use crate::store;
 use anyhow::Context;
-use crypto_shared::{Metrics, NormalizedMessage};
+use crypto_shared::{lag_seconds, Metrics, NormalizedMessage};
+use prometheus::HistogramVec;
 use rdkafka::client::ClientContext;
 use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{CommitMode, Consumer, ConsumerContext, Rebalance, StreamConsumer};
@@ -14,7 +15,7 @@ use sqlx::PgPool;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::time::{interval, timeout, Instant, MissedTickBehavior};
 use tracing::{error, info, warn};
 
@@ -64,6 +65,7 @@ pub struct Processor {
     dlq_producer: FutureProducer,
     pool: PgPool,
     metrics: Arc<Metrics>,
+    store_lag: HistogramVec,
 }
 
 impl Processor {
@@ -86,10 +88,15 @@ impl Processor {
             .set("batch.num.messages", "1")
             .create()?;
 
+        let store_lag = metrics.lag_histogram(
+            "store_lag_seconds",
+            "Seconds from the exchange's event time to the database commit that stored the event",
+        )?;
         let pool = store::connect(&config.postgres_url).await?;
         consumer.subscribe(&[&config.kafka_topic_order_books, &config.kafka_topic_trades])?;
 
-        Ok(Self { config, consumer, dlq_producer, pool, metrics: Arc::new(metrics) })
+        let metrics = Arc::new(metrics);
+        Ok(Self { config, consumer, dlq_producer, pool, metrics, store_lag })
     }
 
     /// Runs until `shutdown` completes, then stores what is left and leaves the
@@ -243,6 +250,12 @@ impl Processor {
 
         if !messages.is_empty() {
             let written = store::write(&self.pool, &messages).await.context("PostgreSQL")?;
+            let now = SystemTime::now();
+            for &index in &written.stored {
+                let message = messages[index];
+                let lag = lag_seconds(message.event_time(), now);
+                self.store_lag.with_label_values(&[message.kind()]).observe(lag);
+            }
             let (trades, books) = (written.trades, written.order_books);
             let rejected = written.rejected.len();
             let repeated = messages.len() as u64 - trades - books - rejected as u64;

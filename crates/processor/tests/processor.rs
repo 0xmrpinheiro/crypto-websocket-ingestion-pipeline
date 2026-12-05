@@ -341,3 +341,38 @@ async fn reads_on_after_a_rebalance_during_an_outage() {
     })
     .await;
 }
+
+/// How many events of this kind went into `store_lag_seconds`.
+fn store_lag_count(metrics: &Metrics, kind: &str) -> u64 {
+    let text = prometheus::TextEncoder::new().encode_to_string(&metrics.registry().gather());
+    let start = format!("store_lag_seconds_count{{kind=\"{kind}\"}} ");
+    let line = text.unwrap().lines().find_map(|line| line.strip_prefix(&start).map(str::to_string));
+    line.map_or(0, |count| count.parse().unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn store_lag_counts_only_new_rows() {
+    with_database("processor_test_store_lag", |url| async move {
+        let kafka = Kafka::start(1);
+        let pool = store::connect(&url).await.unwrap();
+        let payload = serde_json::to_vec(&trade("GOOD", 7)).unwrap();
+        let processor = Running::start(&kafka, &url).await;
+
+        kafka.send(0, "k", &payload).await;
+        wait_for("committed", async || kafka.committed() == Some(1)).await;
+        assert_eq!(store_lag_count(&processor.metrics, "trade"), 1);
+
+        // The same event again, twice: once already stored, once a copy in the batch.
+        kafka.send(0, "k", &payload).await;
+        kafka.send(0, "k", &payload).await;
+        wait_for("committed", async || kafka.committed() == Some(3)).await;
+        assert_eq!(text(&pool, "SELECT count(*)::text FROM trades").await, "1");
+        assert_eq!(store_lag_count(&processor.metrics, "trade"), 1);
+        assert_eq!(store_lag_count(&processor.metrics, "depth"), 0);
+
+        processor.stop().await;
+        pool.close().await;
+    })
+    .await;
+}

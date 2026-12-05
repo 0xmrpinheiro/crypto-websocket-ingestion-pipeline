@@ -339,6 +339,7 @@ async fn a_bad_row_does_not_affect_the_others() {
         assert_eq!((written.trades, written.order_books), (2, 1));
         assert_eq!(written.rejected.len(), 1);
         assert_eq!(written.rejected[0].0, 1);
+        assert_eq!(written.stored, [0, 2, 3]);
         assert!(written.rejected[0].1.contains("invalid byte sequence"), "{written:?}");
         let ids = "SELECT string_agg(trade_id::text, ',' ORDER BY trade_id) FROM trades";
         assert_eq!(text(&pool, ids).await, "1,3");
@@ -357,6 +358,8 @@ async fn writing_twice_stores_once() {
 
         let first = store::write(&pool, &messages).await.unwrap();
         assert_eq!((first.trades, first.order_books), (1, 1));
+        // The store lag is measured for these only.
+        assert_eq!(first.stored, [0, 2]);
         assert_eq!(store::write(&pool, &messages).await.unwrap(), store::Written::default());
         pool.close().await;
     })

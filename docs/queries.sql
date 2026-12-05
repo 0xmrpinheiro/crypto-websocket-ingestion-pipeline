@@ -91,7 +91,26 @@ ORDER BY symbol, missing_from;
 -- (0 rows)
 
 
--- 5. Rows set aside by the upgrade from an earlier version (see the README).
+-- 5. Gaps in order-book update ids: updates the pipeline did not store. Each
+--    update of a stream covers the ids first_update_id to final_update_id, so the
+--    next one starts at final_update_id + 1. While it runs, the collector counts
+--    the same gaps in /metrics (see the README).
+SELECT stream_id, missing_from, missing_to, missing_to - missing_from + 1 AS missing
+FROM (
+    SELECT
+        stream_id,
+        lag(final_update_id) OVER (PARTITION BY stream_id ORDER BY final_update_id) + 1
+            AS missing_from,
+        first_update_id - 1 AS missing_to
+    FROM order_books
+) AS steps
+WHERE missing_to >= missing_from
+ORDER BY stream_id, missing_from;
+-- stream_id|missing_from|missing_to|missing
+-- (0 rows)
+
+
+-- 6. Rows set aside by the upgrade from an earlier version (see the README).
 --    Both counts are 0 in a database that was created by this version.
 SELECT 'trades_set_aside' AS "table", count(*) AS rows FROM trades_set_aside
 UNION ALL

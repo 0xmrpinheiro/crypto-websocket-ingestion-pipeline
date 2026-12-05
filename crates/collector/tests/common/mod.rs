@@ -65,12 +65,18 @@ impl Collector {
         std::fs::read_to_string(&self.log).unwrap()
     }
 
-    pub async fn messages_processed(&self) -> Option<u64> {
+    /// The answer of `/metrics`, headers included.
+    pub async fn metrics(&self) -> Option<String> {
         let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, self.metrics_port)).await.ok()?;
         let request = "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).await.ok()?;
         let mut body = String::new();
         stream.read_to_string(&mut body).await.ok()?;
+        Some(body)
+    }
+
+    pub async fn messages_processed(&self) -> Option<u64> {
+        let body = self.metrics().await?;
         let line = body.lines().find(|line| line.starts_with("messages_processed_total "))?;
         line.split(' ').nth(1)?.parse().ok()
     }
