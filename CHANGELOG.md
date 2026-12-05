@@ -37,6 +37,8 @@ All notable changes to this project are listed here. The format follows
 - sqlx is now 0.8, which removes known vulnerabilities from the build.
 - Docker Compose passes the documented settings on, the host ports can be changed,
   and both programs have a restart policy and a health check.
+- PostgreSQL and Kafka get 60 seconds to start before a failed health check counts,
+  so a slow first start no longer stops `docker compose up`.
 
 ### Removed
 
@@ -45,7 +47,7 @@ All notable changes to this project are listed here. The format follows
 
 ### Added
 
-- README: how to upgrade from an earlier version, with a backup command first.
+- README: how to upgrade from an earlier version, with backup and restore commands.
 - README: what can be lost, supported platforms, what this is and is not, and how
   to record live data.
 - `docs/queries.sql`: example queries, tested against the replay.

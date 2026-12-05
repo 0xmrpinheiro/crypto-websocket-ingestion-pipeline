@@ -167,8 +167,10 @@ and the check for gaps in trade ids found none.
 `docker compose stop collector` stops recording. Events after that are not
 fetched later. In PowerShell, run `Remove-Item Env:COLLECTOR__BINANCE_BASE_URL`
 before the next `docker compose up`, or it reads live data again. A CI job does
-the same recording once a week; it is allowed to fail, because Binance may not be
-reachable from the CI machines.
+the same recording once a week, through Binance's market-data address
+`wss://data-stream.binance.vision:443`. It is allowed to fail: Binance refuses
+connections from some countries, including the United States, where most CI
+machines are.
 
 ## Binance Spot and configuration
 
@@ -246,7 +248,22 @@ docker compose exec -T postgres pg_dump -U postgres -f /tmp/backup.sql crypto
 docker compose cp postgres:/tmp/backup.sql backup.sql
 ```
 
-`backup.sql` is plain SQL. `psql` can load it into an empty database.
+`backup.sql` is plain SQL. To restore it, stop the processor and load the file
+into an empty database:
+
+```sh
+docker compose stop processor
+docker compose exec -T postgres dropdb -U postgres crypto
+docker compose exec -T postgres createdb -U postgres crypto
+docker compose exec -T postgres psql -U postgres -d crypto -v ON_ERROR_STOP=1 < backup.sql
+```
+
+In PowerShell, copy the file in and load it there instead of the last line:
+
+```powershell
+docker compose cp backup.sql postgres:/tmp/backup.sql
+docker compose exec -T postgres psql -U postgres -d crypto -v ON_ERROR_STOP=1 -f /tmp/backup.sql
+```
 
 The processor updates the database when it starts. From an earlier version it:
 

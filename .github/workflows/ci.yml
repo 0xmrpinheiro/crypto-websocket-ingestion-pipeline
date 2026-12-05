@@ -92,7 +92,7 @@ jobs:
       - name: The README queries give the README output
         run: |
           expected=$'BTCUSDT|424242|65000.00|0.001|65\nBTCUSDT|400|402|64999.00|0.021'
-          for attempt in $(seq 60); do
+          for _ in $(seq 60); do
             actual=$(
               docker compose exec -T postgres psql -U postgres -d crypto -Atc "SELECT symbol, trade_id, price, quantity, quote_quantity FROM trades WHERE stream_id = 'btcusdt@trade' AND trade_id = 424242"
               docker compose exec -T postgres psql -U postgres -d crypto -Atc "SELECT symbol, first_update_id, final_update_id, bids->0->>'price', asks->0->>'quantity' FROM order_books WHERE stream_id = 'btcusdt@depth@100ms' AND final_update_id = 402"
@@ -135,10 +135,12 @@ jobs:
         with:
           persist-credentials: false
       - run: docker compose build collector
-      - name: Record live data (README commands)
+      - name: Record live data (README commands, other address)
+        # The README uses wss://stream.binance.com:443. Binance refuses that address from
+        # the United States, where most GitHub runners are; this market-data address may work.
         run: |
           docker compose down -v
-          COLLECTOR__BINANCE_BASE_URL=wss://stream.binance.com:443 docker compose up -d --no-build
+          COLLECTOR__BINANCE_BASE_URL=wss://data-stream.binance.vision:443 docker compose up -d --no-build
           sleep 60
           docker compose logs collector
           docker compose exec -T postgres psql -U postgres -d crypto -c "SELECT symbol, count(*) AS trades FROM trades GROUP BY symbol ORDER BY symbol"
