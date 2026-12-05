@@ -556,6 +556,16 @@ The container build runs the workspace tests. Native builds also need a C/C++
 toolchain and CMake for `librdkafka`; on Windows, run Cargo from a Visual Studio
 Developer Command Prompt with C++ build tools installed.
 
+## Roadmap
+
+Planned work is tracked as issues in the
+[v0.2.0 milestone](https://github.com/0xmrpinheiro/crypto-websocket-ingestion-pipeline/milestone/1):
+an optional order-book snapshot and rebuild, backfilling trade-id gaps over REST,
+`aggTrade` and `kline_1m` streams, and testing on macOS and Windows. Until they ship,
+[What this is and is not](#what-this-is-and-is-not) describes what the pipeline does today.
+To suggest something else,
+[open an issue](https://github.com/0xmrpinheiro/crypto-websocket-ingestion-pipeline/issues/new).
+
 ## Changes
 
 See [CHANGELOG.md](CHANGELOG.md).
