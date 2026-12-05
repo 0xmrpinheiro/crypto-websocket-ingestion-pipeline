@@ -24,6 +24,13 @@ services:
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
       KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
       KAFKA_LOG_DIRS: /var/lib/kafka/data
+      # How long Kafka keeps events, for each topic: until they are older than
+      # KAFKA_RETENTION_HOURS or the topic is larger than KAFKA_RETENTION_BYTES.
+      # Kafka deletes whole segment files, so a topic can be up to one segment larger.
+      # See "Disk use" in the README.
+      KAFKA_LOG_RETENTION_HOURS: ${KAFKA_RETENTION_HOURS:-72}
+      KAFKA_LOG_RETENTION_BYTES: ${KAFKA_RETENTION_BYTES:-2147483648}
+      KAFKA_LOG_SEGMENT_BYTES: 104857600
     ports:
       - "127.0.0.1:${KAFKA_HOST_PORT:-9092}:9092"
     volumes:
@@ -64,6 +71,12 @@ services:
   replay:
     <<: *pipeline
     command: [replay_ws]
+    environment:
+      # Made-up events instead of the two fixtures. See "Volume test" in the README.
+      REPLAY_EVENTS:
+      REPLAY_RATE:
+      REPLAY_SEED:
+      REPLAY_SYMBOLS:
 
   collector:
     <<: *pipeline
@@ -78,6 +91,7 @@ services:
       COLLECTOR__BINANCE_BASE_URL: ${COLLECTOR__BINANCE_BASE_URL:-ws://replay:8080}
       # A name without a value is passed on only when it is set in the shell or .env.
       COLLECTOR__SYMBOLS:
+      COLLECTOR__STREAMS:
       COLLECTOR__KAFKA_TOPIC_ORDER_BOOKS:
       COLLECTOR__KAFKA_TOPIC_TRADES:
       COLLECTOR__RECONNECT_BASE_DELAY_MS:
