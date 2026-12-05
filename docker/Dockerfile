@@ -11,6 +11,9 @@ RUN cargo test --locked --workspace \
     && install -D target/release/examples/replay_ws /out/replay_ws
 
 FROM debian:bookworm-slim
+LABEL org.opencontainers.image.source="https://github.com/0xmrpinheiro/crypto-websocket-ingestion-pipeline" \
+      org.opencontainers.image.licenses="MIT OR Apache-2.0" \
+      org.opencontainers.image.description="Binance Spot WebSocket to Kafka to PostgreSQL: collector, processor and replay server"
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates zlib1g \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
