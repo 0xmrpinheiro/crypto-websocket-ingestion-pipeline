@@ -1,0 +1,138 @@
+//! Gaps and lag as the running collector reports them in `/metrics`. No Kafka is needed.
+
+mod common;
+
+use common::Collector;
+use futures::{SinkExt, StreamExt};
+use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+fn now_ms() -> u128 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()
+}
+
+fn trade(id: u64) -> String {
+    let time = now_ms();
+    format!(
+        r#"{{"stream":"btcusdt@trade","data":{{"e":"trade","E":{time},"s":"BTCUSDT","t":{id},"p":"1.00","q":"1.0","T":{time},"m":true}}}}"#
+    )
+}
+
+fn depth(first: u64, last: u64) -> String {
+    let time = now_ms();
+    format!(
+        r#"{{"stream":"btcusdt@depth@100ms","data":{{"e":"depthUpdate","E":{time},"s":"BTCUSDT","U":{first},"u":{last},"b":[["1.00","1"]],"a":[]}}}}"#
+    )
+}
+
+/// The value of one line of `/metrics`, such as `trade_id_gaps_total{...}`.
+fn value(metrics: &str, name: &str) -> f64 {
+    let line = metrics.lines().find(|line| line.starts_with(&format!("{name} ")));
+    let line = line.unwrap_or_else(|| panic!("no {name} in {metrics}"));
+    line.rsplit(' ').next().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn counts_gaps_inside_a_connection_and_across_a_reconnect() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counter = connections.clone();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            let number = counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut socket = accept_async(stream).await.unwrap();
+                let events = match number {
+                    // Trades 4 and 5 are missing.
+                    0 => vec![trade(1), trade(2), trade(3), depth(1, 2), depth(3, 4), trade(6)],
+                    // Trades 7 to 9 and updates 5 to 9 are lost over the reconnect.
+                    1 => vec![trade(10), depth(10, 12), trade(11), depth(13, 13)],
+                    _ => vec![],
+                };
+                for event in events {
+                    socket.send(Message::Text(event)).await.unwrap();
+                }
+                if number == 0 {
+                    let _ = socket.close(None).await;
+                }
+                while let Some(Ok(_)) = socket.next().await {}
+            });
+        }
+    });
+
+    let mut collector =
+        Collector::start("continuity", &url, &[("COLLECTOR__RECONNECT_BASE_DELAY_MS", "100")]);
+    collector.wait_for_messages(10, Duration::from_secs(15)).await;
+    assert_eq!(connections.load(Ordering::SeqCst), 2);
+
+    let metrics = collector.metrics().await.unwrap();
+    let trades = r#"{across_reconnect="false",symbol="BTCUSDT"}"#;
+    let trades_reconnect = r#"{across_reconnect="true",symbol="BTCUSDT"}"#;
+    let depth = r#"{across_reconnect="false",stream="btcusdt@depth@100ms"}"#;
+    let depth_reconnect = r#"{across_reconnect="true",stream="btcusdt@depth@100ms"}"#;
+    for (name, labels, expected) in [
+        ("trade_id_gaps_total", trades, 1.0),
+        ("trade_ids_missed_total", trades, 2.0),
+        ("trade_id_gaps_total", trades_reconnect, 1.0),
+        ("trade_ids_missed_total", trades_reconnect, 3.0),
+        ("depth_update_gaps_total", depth, 0.0),
+        ("depth_update_ids_missed_total", depth, 0.0),
+        ("depth_update_gaps_total", depth_reconnect, 1.0),
+        ("depth_update_ids_missed_total", depth_reconnect, 5.0),
+        // Configured but never sent: shown as 0.
+        ("trade_id_gaps_total", r#"{across_reconnect="false",symbol="ETHUSDT"}"#, 0.0),
+    ] {
+        assert_eq!(value(&metrics, &format!("{name}{labels}")), expected, "{name}{labels}");
+    }
+
+    // Every event was received within a minute of its event time.
+    assert_eq!(value(&metrics, r#"receive_lag_seconds_count{kind="trade"}"#), 6.0);
+    assert_eq!(value(&metrics, r#"receive_lag_seconds_count{kind="depth"}"#), 4.0);
+    assert_eq!(value(&metrics, r#"receive_lag_seconds_bucket{kind="trade",le="60"}"#), 6.0);
+
+    let log = collector.log();
+    for line in [
+        "Gap in trades of BTCUSDT: 2 trade ids missing, 4 to 5",
+        "Gap in trades of BTCUSDT after a reconnect: 3 trade ids missing, 7 to 9",
+        "Gap in order-book updates of btcusdt@depth@100ms after a reconnect: 5 update ids missing, 5 to 9",
+    ] {
+        assert!(log.contains(line), "{line}\n{log}");
+    }
+    assert_eq!(log.matches("Gap in").count(), 3, "{log}");
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // the handshake callback's type is fixed
+async fn reads_only_the_configured_streams() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (path_sender, path) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut path_sender = Some(path_sender);
+        let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                        response| {
+            let _ = path_sender.take().unwrap().send(request.uri().to_string());
+            Ok(response)
+        };
+        let mut socket = tokio_tungstenite::accept_hdr_async(stream, callback).await.unwrap();
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+
+    let env = [("COLLECTOR__SYMBOLS", "ethusdt,BTCUSDT"), ("COLLECTOR__STREAMS", "trade,depth")];
+    let mut collector = Collector::start("streams", &url, &env);
+    let path = tokio::time::timeout(Duration::from_secs(10), path).await.unwrap().unwrap();
+    assert_eq!(path, "/stream?streams=ethusdt@trade/ethusdt@depth/btcusdt@trade/btcusdt@depth");
+
+    let metrics = collector.metrics().await.unwrap();
+    assert!(metrics
+        .contains(r#"depth_update_gaps_total{across_reconnect="false",stream="ethusdt@depth"} 0"#));
+    assert!(!metrics.contains("@depth@100ms"), "{metrics}");
+    assert_eq!(collector.exit_status(), None);
+}

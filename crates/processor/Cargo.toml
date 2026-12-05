@@ -18,3 +18,4 @@ sqlx = { workspace = true }
 anyhow = { workspace = true }
 config = { workspace = true }
 axum = { workspace = true }
+prometheus = { workspace = true }

@@ -11,7 +11,7 @@ mod types;
 
 pub use dedup::Deduplicator;
 pub use http::router;
-pub use metrics::Metrics;
+pub use metrics::{lag_seconds, Metrics, LAG_BUCKETS};
 pub use shutdown::shutdown_signal;
 pub use types::{
     BinanceOrderBook, BinanceStreamData, BinanceStreamEvent, BinanceTrade, NormalizedMessage,

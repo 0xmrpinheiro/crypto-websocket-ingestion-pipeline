@@ -21,6 +21,7 @@ futures = { workspace = true }
 anyhow = { workspace = true }
 config = { workspace = true }
 axum = { workspace = true }
+prometheus = { workspace = true }
 
 [dev-dependencies]
 rcgen = "0.14"
