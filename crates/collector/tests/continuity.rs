@@ -46,7 +46,7 @@ async fn serve(events: Vec<String>) -> String {
         let (stream, _) = listener.accept().await.unwrap();
         let mut socket = accept_async(stream).await.unwrap();
         for event in events {
-            socket.send(Message::Text(event)).await.unwrap();
+            socket.send(Message::Text(event.into())).await.unwrap();
         }
         while let Some(Ok(_)) = socket.next().await {}
     });
@@ -80,7 +80,7 @@ async fn counts_gaps_inside_a_connection_and_across_a_reconnect() {
                     _ => vec![],
                 };
                 for event in events {
-                    socket.send(Message::Text(event)).await.unwrap();
+                    socket.send(Message::Text(event.into())).await.unwrap();
                 }
                 if number == 0 {
                     let _ = socket.close(None).await;

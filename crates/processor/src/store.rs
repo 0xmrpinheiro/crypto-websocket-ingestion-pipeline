@@ -173,7 +173,7 @@ mod tests {
     fn embedded_migrations_have_no_carriage_returns() {
         assert_eq!(MIGRATOR.iter().count(), 2);
         for migration in MIGRATOR.iter() {
-            assert!(!migration.sql.contains('\r'), "{}", migration.description);
+            assert!(!migration.sql.as_str().contains('\r'), "{}", migration.description);
         }
     }
 

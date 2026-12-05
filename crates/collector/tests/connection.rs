@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_tungstenite::{accept_async, WebSocketStream};
 
 /// Start a server that runs `handle` on every connection. Returns its URL and the
 /// number of connections.
@@ -89,7 +90,7 @@ async fn a_long_connection_makes_the_next_delay_short_again() {
         async move {
             if number == 2 {
                 tokio::time::sleep(Duration::from_secs(31)).await;
-                let _ = socket.send(Message::Ping(Vec::new())).await;
+                let _ = socket.send(Message::Ping(Bytes::new())).await;
             }
             let _ = socket.close(None).await;
         }
@@ -131,7 +132,7 @@ async fn keeps_reading_while_kafka_is_down() {
     let (url, connections) = server(|mut socket| async move {
         for id in 1..=50 {
             let trade = TRADE.trim().replace("424242", &id.to_string());
-            let _ = socket.send(Message::Text(trade)).await;
+            let _ = socket.send(Message::Text(trade.into())).await;
         }
         stay_open(socket).await;
     })

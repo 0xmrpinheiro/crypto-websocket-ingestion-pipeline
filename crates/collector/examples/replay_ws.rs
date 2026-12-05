@@ -15,7 +15,8 @@ use futures::{SinkExt, StreamExt};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
-use tokio_tungstenite::{accept_async, tungstenite::Message, WebSocketStream};
+use tokio_tungstenite::tungstenite::{Bytes, Message};
+use tokio_tungstenite::{accept_async, WebSocketStream};
 
 const TRADE: &str = include_str!("../../../fixtures/binance-trade.json");
 const DEPTH: &str = include_str!("../../../fixtures/binance-depth.json");
@@ -89,7 +90,7 @@ async fn replay(stream: TcpStream, settings: Settings) -> anyhow::Result<()> {
                 Some(message) if !message.is_close() => {}
                 _ => return Ok(()),
             },
-            _ = ping.tick() => websocket.send(Message::Ping(Vec::new())).await?,
+            _ = ping.tick() => websocket.send(Message::Ping(Bytes::new())).await?,
         }
     }
 }
@@ -110,7 +111,7 @@ async fn send_made_up_events(
                 tokio::time::sleep_until(due).await;
             }
         }
-        websocket.feed(Message::Text(generator.next_event(now_ms()))).await?;
+        websocket.feed(Message::Text(generator.next_event(now_ms()).into())).await?;
         sent += 1;
         if sent.is_multiple_of(FLUSH_EVERY) {
             websocket.flush().await?;

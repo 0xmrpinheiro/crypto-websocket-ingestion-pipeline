@@ -1,11 +1,11 @@
 use anyhow::Context;
-use rustls::crypto::ring::default_provider;
+use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::pki_types::{pem::PemObject, CertificateDer};
 use rustls::{ClientConfig, RootCertStore};
 use std::path::Path;
 use std::sync::Arc;
 
-/// Make `ring` the process-wide rustls provider.
+/// Make `aws-lc-rs` the process-wide rustls provider.
 ///
 /// [`client_config`] names the provider explicitly and does not need this. It is
 /// a second guard for any rustls use that relies on the process default, which

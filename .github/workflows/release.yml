@@ -35,7 +35,7 @@ jobs:
       # The registry takes only lower-case names, and owner names can have capitals.
       - name: Image name in lower case
         run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Image name and labels
