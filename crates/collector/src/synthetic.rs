@@ -173,7 +173,9 @@ mod tests {
 
     #[test]
     fn events_parse_and_have_no_gaps() {
-        let mut continuity = Continuity::default();
+        let streams =
+            ["btcusdt@trade", "btcusdt@depth@100ms", "ethusdt@trade", "ethusdt@depth@100ms"];
+        let mut continuity = Continuity::new(&streams.map(String::from));
         let (mut trades, mut books) = (0, 0);
         for text in events(42, 20_000) {
             let event: BinanceStreamEvent = serde_json::from_str(&text).unwrap();

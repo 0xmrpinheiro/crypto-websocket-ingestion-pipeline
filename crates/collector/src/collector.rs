@@ -1,6 +1,6 @@
 use crate::config::CollectorConfig;
 use crate::connection::ConnectionManager;
-use crate::continuity::{Continuity, Gap};
+use crate::continuity::{Continuity, Finding, Gap, Reset, SkipReason, Skipped};
 use crate::publisher::Publisher;
 use crate::tls::client_config;
 use anyhow::Context;
@@ -30,6 +30,8 @@ struct StreamMetrics {
     trade_ids_missed: IntCounterVec,
     depth_gaps: IntCounterVec,
     depth_ids_missed: IntCounterVec,
+    not_checked: IntCounterVec,
+    id_resets: IntCounterVec,
     receive_lag: HistogramVec,
 }
 
@@ -57,12 +59,28 @@ impl StreamMetrics {
                 "Order-book update ids that never arrived",
                 &labels("stream"),
             )?,
+            not_checked: metrics.counter_vec(
+                "events_not_checked_total",
+                "Events that were not checked for gaps",
+                &["kind", "reason"],
+            )?,
+            id_resets: metrics.counter_vec(
+                "id_resets_total",
+                "Ids that jumped too far to be a gap; checks go on from the new id",
+                &["kind"],
+            )?,
             receive_lag: metrics.lag_histogram(
                 "receive_lag_seconds",
                 "Seconds from the exchange's event time to receiving the event",
             )?,
         };
         // Show zeros for the streams that are read, before anything happens.
+        for kind in ["trade", "depth"] {
+            this.id_resets.with_label_values(&[kind]);
+            for reason in SkipReason::ALL {
+                this.not_checked.with_label_values(&[kind, reason.label()]);
+            }
+        }
         for stream in streams {
             for across in ["false", "true"] {
                 if let Some(symbol) = stream.strip_suffix("@trade") {
@@ -119,7 +137,7 @@ impl Collector {
             publisher,
             metrics,
             stream_metrics,
-            continuity: Mutex::default(),
+            continuity: Mutex::new(Continuity::new(&streams)),
             tls,
             ws_url,
         })
@@ -198,8 +216,12 @@ impl Collector {
                 let msg = NormalizedMessage::from(event);
                 let lag = lag_seconds(msg.event_time(), SystemTime::now());
                 self.stream_metrics.receive_lag.with_label_values(&[msg.kind()]).observe(lag);
-                if let Some(gap) = self.continuity.lock().expect("not poisoned").check(&msg) {
-                    self.report(&gap);
+                let finding = self.continuity.lock().expect("not poisoned").check(&msg);
+                match finding {
+                    Some(Finding::Gap(gap)) => self.report(&gap),
+                    Some(Finding::Reset(reset)) => self.report_reset(&reset),
+                    Some(Finding::Skipped(skipped)) => self.report_skipped(&skipped),
+                    None => {}
                 }
                 if self.publisher.confirmed(&msg.id()) {
                     return None;
@@ -232,6 +254,34 @@ impl Collector {
             gap.expected,
             gap.received - 1
         );
+    }
+
+    fn report_reset(&self, reset: &Reset) {
+        self.stream_metrics.id_resets.with_label_values(&[reset.kind]).inc();
+        let ids = if reset.kind == "trade" { "Trade ids" } else { "Update ids" };
+        warn!(
+            "{ids} of {} jumped from {} to {}, too far for a gap: checks go on from {}",
+            reset.key, reset.previous, reset.received, reset.received
+        );
+    }
+
+    /// The event is still sent to Kafka.
+    fn report_skipped(&self, skipped: &Skipped) {
+        let labels = [skipped.kind, skipped.reason.label()];
+        self.stream_metrics.not_checked.with_label_values(&labels).inc();
+        // The name comes from the server: keep the log line short.
+        let name: String = skipped.key.chars().take(64).collect();
+        match skipped.reason {
+            SkipReason::UnexpectedStream => {
+                warn!(
+                    "Not checked for gaps: {} event for {name:?}, which was not asked for",
+                    skipped.kind
+                )
+            }
+            SkipReason::FirstIdAfterLast => {
+                warn!("Not checked for gaps: order-book update of {name:?} whose first id is after its last")
+            }
+        }
     }
 
     async fn publish_to_kafka(&self, msg: &NormalizedMessage) -> anyhow::Result<()> {

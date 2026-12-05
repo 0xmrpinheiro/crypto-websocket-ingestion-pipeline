@@ -16,17 +16,41 @@ fn now_ms() -> u128 {
 }
 
 fn trade(id: u64) -> String {
+    trade_of("BTCUSDT", id)
+}
+
+fn trade_of(symbol: &str, id: u64) -> String {
     let time = now_ms();
+    let stream = symbol.to_lowercase();
     format!(
-        r#"{{"stream":"btcusdt@trade","data":{{"e":"trade","E":{time},"s":"BTCUSDT","t":{id},"p":"1.00","q":"1.0","T":{time},"m":true}}}}"#
+        r#"{{"stream":"{stream}@trade","data":{{"e":"trade","E":{time},"s":"{symbol}","t":{id},"p":"1.00","q":"1.0","T":{time},"m":true}}}}"#
     )
 }
 
 fn depth(first: u64, last: u64) -> String {
+    depth_of("btcusdt@depth@100ms", first, last)
+}
+
+fn depth_of(stream: &str, first: u64, last: u64) -> String {
     let time = now_ms();
     format!(
-        r#"{{"stream":"btcusdt@depth@100ms","data":{{"e":"depthUpdate","E":{time},"s":"BTCUSDT","U":{first},"u":{last},"b":[["1.00","1"]],"a":[]}}}}"#
+        r#"{{"stream":"{stream}","data":{{"e":"depthUpdate","E":{time},"s":"BTCUSDT","U":{first},"u":{last},"b":[["1.00","1"]],"a":[]}}}}"#
     )
+}
+
+/// Serve `events` on the first connection and keep it open.
+async fn serve(events: Vec<String>) -> String {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = accept_async(stream).await.unwrap();
+        for event in events {
+            socket.send(Message::Text(event)).await.unwrap();
+        }
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    url
 }
 
 /// The value of one line of `/metrics`, such as `trade_id_gaps_total{...}`.
@@ -135,4 +159,64 @@ async fn reads_only_the_configured_streams() {
         .contains(r#"depth_update_gaps_total{across_reconnect="false",stream="ethusdt@depth"} 0"#));
     assert!(!metrics.contains("@depth@100ms"), "{metrics}");
     assert_eq!(collector.exit_status(), None);
+}
+
+#[tokio::test]
+async fn follows_only_the_streams_it_asked_for_and_survives_wrong_ids() {
+    let events = vec![
+        // Not asked for: skipped, and no new label in /metrics.
+        trade_of("XRPUSDT", 1),
+        trade_of("XRPUSDT", 50),
+        depth_of("xrpusdt@depth@100ms", 1, 2),
+        depth_of("xrpusdt@depth@100ms", 10, 12),
+        // One wrong id, then the real ones go on, with trade 5 missing.
+        trade(1),
+        trade(u64::MAX),
+        trade(2),
+        trade(3),
+        trade(4),
+        trade(6),
+        // An update whose first id is after its last: skipped, not a gap.
+        depth(1, 2),
+        depth(20, 10),
+        depth(3, 3),
+    ];
+    let url = serve(events).await;
+    let mut collector = Collector::start("unexpected", &url, &[]);
+    collector.wait_for_messages(13, Duration::from_secs(15)).await;
+
+    let metrics = collector.metrics().await.unwrap();
+    assert!(!metrics.contains("XRPUSDT") && !metrics.contains("xrpusdt"), "{metrics}");
+    let trades = r#"{across_reconnect="false",symbol="BTCUSDT"}"#;
+    let depth = r#"{across_reconnect="false",stream="btcusdt@depth@100ms"}"#;
+    for (name, labels, expected) in [
+        ("events_not_checked_total", r#"{kind="trade",reason="unexpected_stream"}"#, 2.0),
+        ("events_not_checked_total", r#"{kind="depth",reason="unexpected_stream"}"#, 2.0),
+        ("events_not_checked_total", r#"{kind="depth",reason="first_id_after_last"}"#, 1.0),
+        ("events_not_checked_total", r#"{kind="trade",reason="first_id_after_last"}"#, 0.0),
+        ("id_resets_total", r#"{kind="trade"}"#, 2.0),
+        ("id_resets_total", r#"{kind="depth"}"#, 0.0),
+        ("trade_id_gaps_total", trades, 1.0),
+        ("trade_ids_missed_total", trades, 1.0),
+        ("depth_update_gaps_total", depth, 0.0),
+        ("depth_update_ids_missed_total", depth, 0.0),
+    ] {
+        assert_eq!(value(&metrics, &format!("{name}{labels}")), expected, "{name}{labels}");
+    }
+
+    let log = collector.log();
+    for line in [
+        r#"Not checked for gaps: trade event for "XRPUSDT", which was not asked for"#,
+        r#"Not checked for gaps: order-book update of "btcusdt@depth@100ms" whose first id is after its last"#,
+        "Trade ids of BTCUSDT jumped from 1 to 18446744073709551615, too far for a gap",
+        "Trade ids of BTCUSDT jumped from 18446744073709551615 to 2, too far for a gap",
+        "Gap in trades of BTCUSDT: 1 trade ids missing, 5 to 5",
+    ] {
+        assert!(
+            log.contains(line),
+            "{line}
+{log}"
+        );
+    }
+    assert_eq!(log.matches("Gap in").count(), 1, "{log}");
 }
