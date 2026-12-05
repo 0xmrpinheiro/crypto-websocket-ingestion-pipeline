@@ -1,9 +1,14 @@
 # Changelog
 
 All notable changes to this project are listed here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/). There are no releases yet.
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## Unreleased
+
+## 0.1.0 - 2026-12-05
+
+The first release. Its image is
+`ghcr.io/0xmrpinheiro/crypto-websocket-ingestion-pipeline:0.1.0`.
 
 ### Fixed
 
