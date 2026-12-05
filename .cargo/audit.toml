@@ -1,0 +1,11 @@
+# Settings for `cargo audit`.
+[advisories]
+# These crates are in Cargo.lock but are never built. They belong to the MySQL
+# and SQLite parts of sqlx, which this project does not use. Check with:
+#   cargo tree -i rsa --target all
+#   cargo tree -i libsqlite3-sys --target all
+# Both print "nothing to print". Remove an entry when the crate leaves Cargo.lock.
+ignore = [
+    "RUSTSEC-2023-0071", # rsa: Marvin attack, timing side channel
+    "RUSTSEC-2026-0459", # libsqlite3-sys: bundled C SQLite CVE
+]

@@ -4,6 +4,10 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    # Every Monday, to catch new advisories and changes in images and Binance.
+    - cron: "23 4 * * 1"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -51,3 +55,125 @@ jobs:
         run: docker compose config --quiet
       - name: Verify WebSocket replay reaches PostgreSQL
         run: bash scripts/smoke_test.sh
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: cargo install --locked cargo-audit
+      # .cargo/audit.toml lists the advisories that are ignored, and why.
+      - name: Check Cargo.lock for known vulnerabilities
+        run: cargo audit
+
+  quickstart:
+    name: quickstart (README, ubuntu)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+        working-directory: crypto-websocket-ingestion-pipeline
+    steps:
+      # The README starts with "git clone" and "cd". This checks out the same
+      # repository into the same folder, at the commit under test.
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          path: crypto-websocket-ingestion-pipeline
+      - name: Start the demo (README quick start)
+        run: |
+          docker compose build collector
+          docker compose up -d --no-build
+      - name: The README queries give the README output
+        run: |
+          expected=$'BTCUSDT|424242|65000.00|0.001|65\nBTCUSDT|400|402|64999.00|0.021'
+          for _ in $(seq 60); do
+            actual=$(
+              docker compose exec -T postgres psql -U postgres -d crypto -Atc "SELECT symbol, trade_id, price, quantity, quote_quantity FROM trades WHERE stream_id = 'btcusdt@trade' AND trade_id = 424242"
+              docker compose exec -T postgres psql -U postgres -d crypto -Atc "SELECT symbol, first_update_id, final_update_id, bids->0->>'price', asks->0->>'quantity' FROM order_books WHERE stream_id = 'btcusdt@depth@100ms' AND final_update_id = 402"
+            ) || true
+            if [[ "$actual" == "$expected" ]]; then
+              echo "$actual"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Expected:"; echo "$expected"; echo "Got:"; echo "$actual"
+          exit 1
+      - name: docs/queries.sql gives the output in its comments
+        run: |
+          # The expected output is the block of "-- " lines right after each query.
+          awk '/;$/ { block = 1; next } block && /^-- / { print substr($0, 4); next } { block = 0 }' \
+            docs/queries.sql > expected.txt
+          docker compose exec -T postgres psql -U postgres -d crypto -A -v ON_ERROR_STOP=1 \
+            < docs/queries.sql | grep -v '^$' > actual.txt
+          diff expected.txt actual.txt
+      - name: Show logs
+        if: failure()
+        run: docker compose logs collector processor
+      - name: Stop the demo
+        if: always()
+        run: docker compose down -v
+
+  live-binance:
+    name: live Binance data (weekly, non-blocking)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # Binance or the runner's network can refuse the connection. That must not fail CI.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: docker compose build collector
+      - name: Record live data (README commands, other address)
+        # The README uses wss://stream.binance.com:443. Binance refuses that address from
+        # the United States, where most GitHub runners are; this market-data address may work.
+        run: |
+          docker compose down -v
+          COLLECTOR__BINANCE_BASE_URL=wss://data-stream.binance.vision:443 docker compose up -d --no-build
+          sleep 60
+          docker compose logs collector
+          docker compose exec -T postgres psql -U postgres -d crypto -c "SELECT symbol, count(*) AS trades FROM trades GROUP BY symbol ORDER BY symbol"
+          docker compose exec -T postgres psql -U postgres -d crypto -c "SELECT symbol, count(*) AS updates FROM order_books GROUP BY symbol ORDER BY symbol"
+          docker compose exec -T postgres psql -U postgres -d crypto < docs/queries.sql
+      - name: Rows arrived
+        run: |
+          sql() { docker compose exec -T postgres psql -U postgres -d crypto -Atc "$1"; }
+          trades=$(sql "SELECT count(*) FROM trades")
+          books=$(sql "SELECT count(*) FROM order_books")
+          echo "trades: $trades, order book updates: $books"
+          (( trades > 0 && books > 0 ))
+      - name: Stop the pipeline
+        if: always()
+        run: docker compose down -v
+
+  all-checks:
+    name: all checks passed
+    if: always()
+    needs: [lint-and-test, replay, audit, quickstart, live-binance]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # live-binance is left out on purpose: it is allowed to fail.
+      - name: Every blocking job succeeded
+        env:
+          RESULTS: >-
+            ${{ needs.lint-and-test.result }}
+            ${{ needs.replay.result }}
+            ${{ needs.audit.result }}
+            ${{ needs.quickstart.result }}
+        run: |
+          echo "Results: $RESULTS"
+          for result in $RESULTS; do
+            [[ "$result" == success ]] || exit 1
+          done
