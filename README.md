@@ -473,8 +473,7 @@ The release workflow publishes the image of your copy under your own account: se
 or `v0.1.0-rc.1` is pushed. Other tags do not start it, and nothing else does. The image holds the collector, the processor and the replay server, and
 its build runs the tests.
 
-There is no release yet. Once there is one, Compose can use it instead of building
-(the version is an example):
+The first release is 0.1.0. Compose can use its image instead of building:
 
 ```sh
 PIPELINE_IMAGE=ghcr.io/0xmrpinheiro/crypto-websocket-ingestion-pipeline:0.1.0 docker compose up -d --no-build
