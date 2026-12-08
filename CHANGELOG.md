@@ -5,6 +5,12 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+### Security
+
+- serde_json is now 1.0.157, which fixes RUSTSEC-2026-0649 and RUSTSEC-2026-0650.
+  `cargo audit` reported both for 1.0.154.
+- pin-project-lite is now 0.2.19. The 0.2.18 in `Cargo.lock` had been yanked.
+
 ## 0.1.0 - 2026-12-05
 
 The first release. Its image is
