@@ -361,7 +361,13 @@ BTCUSDT and ETHUSDT, default streams). Between the first and the ninth minute
 
 In that time 221 trades and 20 order-book updates arrived per second. A stored trade
 took about 256 bytes and an order-book update about 1,780 bytes. In Kafka, the
-collector compresses messages, so a trade took 44 bytes there.
+collector compressed messages with snappy, so a trade took 44 bytes there.
+
+The collector now compresses with LZ4, because librdkafka on Windows has no snappy.
+On one minute of the same streams (9 December 2026), compressed in batches of up to
+5 ms and 10 KB as the producer makes them, LZ4 made the trades about a fifth smaller
+than snappy and the order-book updates about 5% larger. So Kafka needs about as much
+in total as above.
 
 These numbers are an extrapolation from 8 minutes. Trades depend on the market: in
 this recording, the trades per minute of one symbol went from about 3,500 to 11,700.
