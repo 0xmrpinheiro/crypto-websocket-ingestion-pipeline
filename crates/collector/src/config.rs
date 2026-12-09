@@ -10,9 +10,15 @@ pub struct CollectorConfig {
     pub kafka_brokers: Vec<String>,
     pub kafka_topic_order_books: String,
     pub kafka_topic_trades: String,
+    /// Optional, so that settings files of earlier versions still work.
+    #[serde(default = "default_agg_trades_topic")]
+    pub kafka_topic_agg_trades: String,
+    #[serde(default = "default_klines_topic")]
+    pub kafka_topic_klines: String,
     pub binance_base_url: String,
     pub symbols: Vec<String>,
-    /// Stream kinds read for every symbol: `trade`, `depth` or `depth@100ms`.
+    /// Stream kinds read for every symbol: `trade`, `aggTrade`, `depth`, `depth@100ms`
+    /// or `kline_1m`.
     #[serde(default = "default_streams")]
     pub streams: Vec<String>,
     pub reconnect_base_delay_ms: u64,
@@ -25,6 +31,14 @@ pub struct CollectorConfig {
     /// PEM file with extra certificates to trust for `wss://`. Optional.
     #[serde(default)]
     pub tls_ca_file: Option<PathBuf>,
+}
+
+fn default_agg_trades_topic() -> String {
+    "crypto.agg_trades".to_string()
+}
+
+fn default_klines_topic() -> String {
+    "crypto.klines".to_string()
 }
 
 fn default_streams() -> Vec<String> {
@@ -63,7 +77,13 @@ impl CollectorConfig {
             anyhow::ensure!(value > 0, "{name} must be greater than 0");
             anyhow::ensure!(value <= MAX_DELAY_MS, "{name} must be at most {MAX_DELAY_MS}");
         }
-        for topic in [&self.kafka_topic_order_books, &self.kafka_topic_trades] {
+        let topics = [
+            &self.kafka_topic_order_books,
+            &self.kafka_topic_trades,
+            &self.kafka_topic_agg_trades,
+            &self.kafka_topic_klines,
+        ];
+        for topic in topics {
             anyhow::ensure!(!topic.trim().is_empty(), "a topic is empty");
         }
         let brokers = &self.kafka_brokers;
@@ -94,10 +114,25 @@ mod tests {
         for bad in [
             CollectorConfig { reconnect_max_delay_ms: u64::MAX, ..good.clone() },
             CollectorConfig { kafka_topic_trades: " ".into(), ..good.clone() },
+            CollectorConfig { kafka_topic_agg_trades: String::new(), ..good.clone() },
+            CollectorConfig { kafka_topic_klines: " ".into(), ..good.clone() },
             CollectorConfig { kafka_brokers: vec![String::new()], ..good.clone() },
             CollectorConfig { kafka_brokers: Vec::new(), ..good.clone() },
         ] {
             assert!(bad.check().is_err());
         }
+    }
+
+    #[test]
+    fn settings_of_earlier_versions_still_work() {
+        let file = std::fs::read_to_string("../../config/collector.toml").unwrap();
+        let new_topics = |line: &&str| line.contains("_agg_trades") || line.contains("_klines");
+        let old: Vec<&str> = file.lines().filter(|line| !new_topics(line)).collect();
+        assert_eq!(file.lines().filter(new_topics).count(), 2);
+        let old = File::from_str(&old.join("\n"), FileFormat::Toml);
+        let config = Config::builder().add_source(old).build().unwrap();
+        let config: CollectorConfig = config.try_deserialize().unwrap();
+        assert_eq!(config.kafka_topic_agg_trades, "crypto.agg_trades");
+        assert_eq!(config.kafka_topic_klines, "crypto.klines");
     }
 }

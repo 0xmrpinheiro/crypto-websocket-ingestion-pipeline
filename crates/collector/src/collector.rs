@@ -19,8 +19,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
 /// After a connection that worked for this long, the next delay is short again.
 const STABLE_AFTER: Duration = Duration::from_secs(30);
-/// Stream kinds whose events the shared types can read.
-const STREAM_KINDS: [&str; 3] = ["trade", "depth", "depth@100ms"];
+/// Stream kinds whose events the shared types can read, spelled as Binance wants them.
+const STREAM_KINDS: [&str; 5] = ["trade", "aggTrade", "depth", "depth@100ms", "kline_1m"];
 /// Binance takes at most this many streams on one connection.
 const MAX_STREAMS: usize = 1024;
 
@@ -28,6 +28,8 @@ const MAX_STREAMS: usize = 1024;
 struct StreamMetrics {
     trade_gaps: IntCounterVec,
     trade_ids_missed: IntCounterVec,
+    agg_trade_gaps: IntCounterVec,
+    agg_trade_ids_missed: IntCounterVec,
     depth_gaps: IntCounterVec,
     depth_ids_missed: IntCounterVec,
     not_checked: IntCounterVec,
@@ -47,6 +49,16 @@ impl StreamMetrics {
             trade_ids_missed: metrics.counter_vec(
                 "trade_ids_missed_total",
                 "Trade ids that never arrived",
+                &labels("symbol"),
+            )?,
+            agg_trade_gaps: metrics.counter_vec(
+                "agg_trade_id_gaps_total",
+                "Holes in the aggregate trade ids of a symbol",
+                &labels("symbol"),
+            )?,
+            agg_trade_ids_missed: metrics.counter_vec(
+                "agg_trade_ids_missed_total",
+                "Aggregate trade ids that never arrived",
                 &labels("symbol"),
             )?,
             depth_gaps: metrics.counter_vec(
@@ -75,7 +87,8 @@ impl StreamMetrics {
             )?,
         };
         // Show zeros for the streams that are read, before anything happens.
-        for kind in ["trade", "depth"] {
+        let reads_agg_trades = streams.iter().any(|stream| stream.ends_with("@aggTrade"));
+        for kind in ["trade", "depth"].into_iter().chain(reads_agg_trades.then_some("aggTrade")) {
             this.id_resets.with_label_values(&[kind]);
             for reason in SkipReason::ALL {
                 this.not_checked.with_label_values(&[kind, reason.label()]);
@@ -87,7 +100,11 @@ impl StreamMetrics {
                     let symbol = symbol.to_uppercase();
                     this.trade_gaps.with_label_values(&[&symbol, across]);
                     this.trade_ids_missed.with_label_values(&[&symbol, across]);
-                } else {
+                } else if let Some(symbol) = stream.strip_suffix("@aggTrade") {
+                    let symbol = symbol.to_uppercase();
+                    this.agg_trade_gaps.with_label_values(&[&symbol, across]);
+                    this.agg_trade_ids_missed.with_label_values(&[&symbol, across]);
+                } else if !stream.ends_with("@kline_1m") {
                     this.depth_gaps.with_label_values(&[stream, across]);
                     this.depth_ids_missed.with_label_values(&[stream, across]);
                 }
@@ -100,6 +117,7 @@ impl StreamMetrics {
         let labels = [gap.key.as_str(), if gap.across_reconnect { "true" } else { "false" }];
         let (gaps, missed) = match gap.kind {
             "trade" => (&self.trade_gaps, &self.trade_ids_missed),
+            "aggTrade" => (&self.agg_trade_gaps, &self.agg_trade_ids_missed),
             _ => (&self.depth_gaps, &self.depth_ids_missed),
         };
         gaps.with_label_values(&labels).inc();
@@ -244,6 +262,7 @@ impl Collector {
         self.stream_metrics.count(gap);
         let (what, ids) = match gap.kind {
             "trade" => ("trades", "trade ids"),
+            "aggTrade" => ("aggregate trades", "aggregate trade ids"),
             _ => ("order-book updates", "update ids"),
         };
         let when = if gap.across_reconnect { " after a reconnect" } else { "" };
@@ -258,7 +277,11 @@ impl Collector {
 
     fn report_reset(&self, reset: &Reset) {
         self.stream_metrics.id_resets.with_label_values(&[reset.kind]).inc();
-        let ids = if reset.kind == "trade" { "Trade ids" } else { "Update ids" };
+        let ids = match reset.kind {
+            "trade" => "Trade ids",
+            "aggTrade" => "Aggregate trade ids",
+            _ => "Update ids",
+        };
         warn!(
             "{ids} of {} jumped from {} to {}, too far for a gap: checks go on from {}",
             reset.key, reset.previous, reset.received, reset.received
@@ -288,6 +311,8 @@ impl Collector {
         let topic = match msg {
             NormalizedMessage::OrderBook(_) => &self.config.kafka_topic_order_books,
             NormalizedMessage::Trade(_) => &self.config.kafka_topic_trades,
+            NormalizedMessage::AggTrade(_) => &self.config.kafka_topic_agg_trades,
+            NormalizedMessage::Kline(_) => &self.config.kafka_topic_klines,
         };
 
         let payload = serde_json::to_string(msg)?;
@@ -320,22 +345,23 @@ impl Collector {
 }
 
 /// The stream names for every symbol and kind, such as `btcusdt@trade`. Names are
-/// trimmed and lowercased; repeated ones are dropped.
+/// trimmed and repeated ones are dropped. Symbols are lowercased, and kinds are
+/// spelled as in [`STREAM_KINDS`] whatever their case: Binance ignores `aggtrade`.
 fn stream_names(symbols: &[String], kinds: &[String]) -> anyhow::Result<Vec<String>> {
     let symbols = clean_list("symbols", symbols, |name| {
+        let name = name.to_lowercase();
         anyhow::ensure!(
             name.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c)),
             "symbols must be names such as btcusdt, not {name:?}"
         );
-        Ok(())
+        Ok(name)
     })?;
     let kinds = clean_list("streams", kinds, |kind| {
-        anyhow::ensure!(
-            STREAM_KINDS.contains(&kind),
-            "streams can be {}, not {kind:?}",
-            STREAM_KINDS.join(", ")
-        );
-        Ok(())
+        let known = STREAM_KINDS.iter().find(|known| known.eq_ignore_ascii_case(kind));
+        let kinds = STREAM_KINDS.join(", ");
+        known
+            .map(|known| known.to_string())
+            .with_context(|| format!("streams can be {kinds}, not {kind:?}"))
     })?;
 
     let names: Vec<String> = symbols
@@ -352,16 +378,18 @@ fn stream_names(symbols: &[String], kinds: &[String]) -> anyhow::Result<Vec<Stri
     Ok(names)
 }
 
+/// Trims each value, refuses empty ones and passes the others through `clean_one`,
+/// which returns the value to use or why it cannot be used.
 fn clean_list(
     setting: &str,
     values: &[String],
-    check: impl Fn(&str) -> anyhow::Result<()>,
+    clean_one: impl Fn(&str) -> anyhow::Result<String>,
 ) -> anyhow::Result<Vec<String>> {
     let mut clean: Vec<String> = Vec::new();
     for value in values {
-        let value = value.trim().to_lowercase();
+        let value = value.trim();
         anyhow::ensure!(!value.is_empty(), "empty entry in {setting}");
-        check(&value)?;
+        let value = clean_one(value)?;
         if !clean.contains(&value) {
             clean.push(value);
         }
@@ -444,10 +472,20 @@ mod tests {
     }
 
     #[test]
+    fn spells_stream_kinds_as_binance_does() {
+        // Binance sends nothing for btcusdt@aggtrade or btcusdt@KLINE_1M.
+        assert_eq!(
+            url_for(&["BTCUSDT"], &["aggtrade", " AggTrade ", "KLINE_1M", "aggTrade"]).unwrap(),
+            "wss://example/stream?streams=btcusdt@aggTrade/btcusdt@kline_1m"
+        );
+    }
+
+    #[test]
     fn rejects_stream_kinds_it_cannot_read() {
-        for kind in ["aggTrade", "depth5", "depth@1000ms", "kline_1m", "ticker", "trade/x"] {
+        for kind in ["aggTrades", "depth5", "depth@1000ms", "kline_5m", "ticker", "trade/x"] {
             let error = url_for(&["btcusdt"], &[kind]).unwrap_err().to_string();
-            assert!(error.starts_with("streams can be trade, depth, depth@100ms, not"), "{error}");
+            let start = "streams can be trade, aggTrade, depth, depth@100ms, kline_1m, not";
+            assert_eq!(error, format!("{start} {kind:?}"));
         }
         assert_eq!(url_for(&["btcusdt"], &[]).unwrap_err().to_string(), "streams is empty");
         let error = url_for(&["btcusdt"], &["trade", ""]).unwrap_err().to_string();

@@ -7,7 +7,7 @@
 
 mod common;
 
-use common::{execute, order_book, text, trade, with_database};
+use common::{agg_trade, execute, kline, order_book, text, trade, with_database};
 use crypto_processor::store;
 use sqlx::postgres::PgPool;
 use std::net::Ipv4Addr;
@@ -361,6 +361,50 @@ async fn writing_twice_stores_once() {
         // The store lag is measured for these only.
         assert_eq!(first.stored, [0, 2]);
         assert_eq!(store::write(&pool, &messages).await.unwrap(), store::Written::default());
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn stores_aggregate_trades_and_klines_once() {
+    with_database("storage_test_new_kinds", |url| async move {
+        let pool = store::connect(&url).await.unwrap();
+        let minute = 1759999980000;
+        let messages = [
+            agg_trade("GOOD", 1),
+            agg_trade("GOOD", 1),
+            agg_trade("GOOD", 2),
+            kline("GOOD", minute, 43, true),
+            kline("GOOD", minute, 43, true),
+            // A minute without trades.
+            kline("GOOD", minute + 60_000, 0, true),
+        ];
+        let messages = messages.iter().collect::<Vec<_>>();
+
+        let first = store::write(&pool, &messages).await.unwrap();
+        assert_eq!((first.agg_trades, first.klines, first.rows()), (2, 2, 4));
+        assert_eq!(first.stored, [0, 2, 3, 5]);
+        assert_eq!(store::write(&pool, &messages).await.unwrap(), store::Written::default());
+
+        let agg_trades = "SELECT string_agg(concat_ws('|', symbol, agg_trade_id, price, quantity,
+                              first_trade_id, last_trade_id, pg_typeof(price), is_buyer_maker,
+                              event_time AT TIME ZONE 'UTC'), ',' ORDER BY agg_trade_id)
+                          FROM agg_trades";
+        let rest = "65000.00|0.003|7|9|numeric|t|2025-10-09 08:53:20";
+        assert_eq!(text(&pool, agg_trades).await, format!("GOOD|1|{rest},GOOD|2|{rest}"));
+        let klines = r#"SELECT string_agg(concat_ws('|', "interval", event_time AT TIME ZONE 'UTC',
+                            close_time - open_time, open, high, low, close, volume, quote_volume,
+                            taker_buy_volume, taker_buy_quote_volume, trade_count,
+                            first_trade_id, last_trade_id), ',' ORDER BY open_time)
+                        FROM klines"#;
+        let prices = "59999|64990.00|65010.00|64980.00|65000.00|1.250|81243.75|0.600|38999.40";
+        let stored = [
+            format!("1m|2025-10-09 08:53:00|{prices}|43|424200|424242"),
+            format!("1m|2025-10-09 08:54:00|{prices}|0|-1|-1"),
+        ];
+        assert_eq!(text(&pool, klines).await, stored.join(","));
         pool.close().await;
     })
     .await;

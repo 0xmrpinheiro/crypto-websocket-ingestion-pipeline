@@ -5,8 +5,18 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+### Added
+
+- The stream kinds `aggTrade` (aggregate trades) and `kline_1m` (one-minute candles),
+  off by default. They go to the new Kafka topics `crypto.agg_trades` and
+  `crypto.klines` and to the new tables `agg_trades` and `klines`, which keep closed
+  candles only. Aggregate trade ids are checked for gaps like trade ids. The processor
+  reads the new topics too: Compose creates them; with your own Kafka, create them.
+
 ### Changed
 
+- The replay sends only the fixtures of the streams that it is asked for, as Binance
+  does. Stream kinds in the settings may be written in any case.
 - serde, serde_core and serde_derive are now 1.0.230, and pin-project-lite is now
   0.2.19. The versions in `Cargo.lock` had been yanked.
 

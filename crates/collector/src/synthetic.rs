@@ -192,6 +192,7 @@ mod tests {
                     assert!(book.first_update_id <= book.final_update_id);
                     assert!(!book.bids.is_empty() && !book.asks.is_empty());
                 }
+                other => panic!("made-up events are trades and order books: {other:?}"),
             }
         }
         // About three in four are trades.
