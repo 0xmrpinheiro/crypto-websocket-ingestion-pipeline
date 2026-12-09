@@ -5,6 +5,13 @@ All notable changes to this project are listed here. The format follows
 
 ## Unreleased
 
+### Added
+
+- The collector can fetch the trades missing from a hole in the trade ids over
+  Binance's REST API (`backfill_trades`, off by default), within a fifth of Binance's
+  request weight limit. New metrics: `trades_backfilled_total` and
+  `trade_gaps_not_filled_total`. See "Trade backfill" in the README.
+
 ### Changed
 
 - serde, serde_core and serde_derive are now 1.0.230, and pin-project-lite is now

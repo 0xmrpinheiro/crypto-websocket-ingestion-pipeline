@@ -136,6 +136,36 @@ pub struct BinanceTrade {
     pub m: bool,
 }
 
+/// One trade from Binance's REST API (`GET /api/v3/historicalTrades`), which the
+/// collector fetches to fill a hole in the trade ids.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinanceRestTrade {
+    pub id: u64,
+    pub price: String,
+    pub qty: String,
+    /// Trade time in milliseconds.
+    pub time: i64,
+    pub is_buyer_maker: bool,
+}
+
+impl BinanceRestTrade {
+    /// The trade as the `<symbol>@trade` stream gives it, for `symbol` as Binance
+    /// writes it, such as `BTCUSDT`. REST gives no event time.
+    pub fn into_trade(self, symbol: &str) -> Trade {
+        Trade {
+            stream_id: format!("{}@trade", symbol.to_lowercase()),
+            symbol: symbol.to_string(),
+            trade_id: self.id,
+            price: self.price,
+            quantity: self.qty,
+            timestamp: self.time,
+            is_buyer_maker: self.is_buyer_maker,
+            event_time: None,
+        }
+    }
+}
+
 impl From<BinanceOrderBook> for OrderBookUpdate {
     fn from(ob: BinanceOrderBook) -> Self {
         OrderBookUpdate {
@@ -255,6 +285,38 @@ mod tests {
         let json = include_str!("../../../fixtures/binance-trade.json").replace(",\"M\":true", "");
         assert!(!json.contains("\"M\""));
         assert!(serde_json::from_str::<BinanceStreamEvent>(&json).is_ok());
+    }
+
+    #[test]
+    fn a_rest_trade_is_the_trade_the_stream_would_have_given() {
+        let json = include_str!("../../../fixtures/binance-historical-trades.json");
+        let trades: Vec<BinanceRestTrade> = serde_json::from_str(json).unwrap();
+        let ids: Vec<u64> = trades.iter().map(|trade| trade.id).collect();
+        assert_eq!(ids, [424240, 424241]);
+
+        let trade = trades[1].clone().into_trade("BTCUSDT");
+        assert_eq!(trade.stream_id, "btcusdt@trade");
+        assert_eq!((trade.price.as_str(), trade.quantity.as_str()), ("65000.00", "0.010"));
+        assert_eq!((trade.timestamp, trade.is_buyer_maker), (1759999999950, true));
+
+        // The same trade from both sources: only the event time differs, so the
+        // collector sees one message id and the database one (symbol, trade id).
+        let streamed = include_str!("../../../fixtures/binance-trade.json");
+        let NormalizedMessage::Trade(streamed) =
+            serde_json::from_str::<BinanceStreamEvent>(streamed).unwrap().into()
+        else {
+            panic!("expected a trade");
+        };
+        let rest = BinanceRestTrade {
+            id: streamed.trade_id,
+            price: streamed.price.clone(),
+            qty: streamed.quantity.clone(),
+            time: streamed.timestamp,
+            is_buyer_maker: streamed.is_buyer_maker,
+        }
+        .into_trade(&streamed.symbol);
+        assert_eq!(rest, Trade { event_time: None, ..streamed.clone() });
+        assert_eq!(NormalizedMessage::Trade(rest).id(), NormalizedMessage::Trade(streamed).id());
     }
 
     #[test]

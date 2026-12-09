@@ -1,3 +1,4 @@
+mod backfill;
 mod collector;
 mod config;
 mod connection;
