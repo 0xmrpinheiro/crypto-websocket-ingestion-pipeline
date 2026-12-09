@@ -44,6 +44,57 @@ jobs:
           TEST_DATABASE_URL: postgresql://postgres:password@localhost:5432/postgres
         run: cargo test --locked -p crypto-processor -- --ignored
 
+  # The Compose stack needs Linux containers, which these runners cannot run (see
+  # "Supported" in the README). Build and test the programs natively instead.
+  native:
+    name: build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            # The server started below trusts local connections: no password.
+            database_url: postgresql://postgres@localhost:5432/postgres
+          - os: windows-latest
+            # The server and password that come with the runner image.
+            database_url: postgresql://postgres:root@localhost:5432/postgres
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install the Rust version used by docker/Dockerfile
+        run: |
+          rustup toolchain install 1.96 --profile minimal
+          rustup default 1.96
+      - name: Start PostgreSQL from Homebrew
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install postgresql@17
+          bin="$(brew --prefix postgresql@17)/bin"
+          "$bin/initdb" -D "$RUNNER_TEMP/postgres" -U postgres --auth=trust \
+            --encoding=UTF8 --locale=en_US.UTF-8
+          "$bin/pg_ctl" -D "$RUNNER_TEMP/postgres" -l "$RUNNER_TEMP/postgres.log" -w start
+      - name: Start the runner's PostgreSQL service
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-Service postgresql-x64-17 -StartupType Manual
+          Start-Service postgresql-x64-17
+          & "$env:PGBIN\pg_isready.exe" --host=localhost --timeout=60
+      # Run every test binary even after one fails, to see all that differs here.
+      - run: cargo test --locked --workspace --no-fail-fast
+      - name: Processor tests against PostgreSQL
+        env:
+          TEST_DATABASE_URL: ${{ matrix.database_url }}
+        run: cargo test --locked -p crypto-processor -- --ignored
+
   replay:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -160,7 +211,7 @@ jobs:
   all-checks:
     name: all checks passed
     if: always()
-    needs: [lint-and-test, replay, audit, quickstart, live-binance]
+    needs: [lint-and-test, native, replay, audit, quickstart, live-binance]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -169,6 +220,7 @@ jobs:
         env:
           RESULTS: >-
             ${{ needs.lint-and-test.result }}
+            ${{ needs.native.result }}
             ${{ needs.replay.result }}
             ${{ needs.audit.result }}
             ${{ needs.quickstart.result }}

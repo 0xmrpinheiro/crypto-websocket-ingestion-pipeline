@@ -13,10 +13,13 @@ Local WebSocket replay or Binance Spot -> Rust collector -> Kafka -> Rust proces
 
 - **Docker Compose with Linux containers** on Linux, macOS or Windows. CI runs the
   stack on Ubuntu. It was also run by hand on Windows 11 with Docker Desktop
-  (Docker Engine 29, Compose v5). macOS is not tested.
+  (Docker Engine 29, Compose v5). macOS is not tested. CI cannot run the stack on
+  macOS or Windows: GitHub's macOS runners have no Docker, and its Windows runners
+  run only Windows containers.
 - **Building outside Docker:** Rust 1.96, the version that CI and
-  [`docker/Dockerfile`](docker/Dockerfile) use. CI builds and tests on Ubuntu
-  only. See [Development](#development).
+  [`docker/Dockerfile`](docker/Dockerfile) use. CI builds and tests the programs on
+  Ubuntu, macOS (Apple silicon) and Windows, with PostgreSQL. See
+  [Development](#development).
 
 ## What this is and is not
 
@@ -559,8 +562,15 @@ one ([`.cargo/audit.toml`](.cargo/audit.toml)) and fails on any other known
 vulnerability.
 
 The container build runs the workspace tests. Native builds also need a C/C++
-toolchain and CMake for `librdkafka`; on Windows, run Cargo from a Visual Studio
-Developer Command Prompt with C++ build tools installed.
+toolchain and CMake on `PATH` for `librdkafka`:
+
+- macOS: Xcode's command line tools and CMake, for example from Homebrew.
+- Windows: Visual Studio or its Build Tools with C++, and CMake. A Visual Studio
+  Developer Command Prompt puts the CMake that comes with Visual Studio on `PATH`;
+  with CMake on `PATH` already, any shell works. CI builds from Git Bash.
+
+On Windows the programs stop on Ctrl-C only: Windows has no SIGTERM, so the two
+tests that stop the collector with it run on Linux and macOS only.
 
 ## Roadmap
 
