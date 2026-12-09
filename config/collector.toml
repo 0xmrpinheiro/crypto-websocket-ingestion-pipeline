@@ -10,3 +10,7 @@ reconnect_max_delay_ms = 30000
 stale_after_ms = 60000
 metrics_port = 9090
 log_level = "info"
+# Fetch the trades missing from holes in the trade ids over REST. Live data only;
+# see "Trade backfill" in the README.
+backfill_trades = false
+binance_rest_url = "https://api.binance.com"

@@ -29,7 +29,9 @@ Local WebSocket replay or Binance Spot -> Rust collector -> Kafka -> Rust proces
   the way, for example while the collector is stopped or reconnecting. See
   [What can be lost](#what-can-be-lost).
 - The collector counts the holes it sees in trade ids and order-book update ids,
-  logs them and shows them in [`/metrics`](#metrics). It never fills them.
+  logs them and shows them in [`/metrics`](#metrics). It can fetch the missing
+  trades over Binance's REST API, if you turn that on: see
+  [Trade backfill](#trade-backfill). It never fills holes in order-book updates.
 - From Kafka into PostgreSQL it is at least once, and each event is stored once.
 - It does not fetch an order-book snapshot over REST and does not rebuild the
   order book. Order-book rows are deltas. After a gap, nothing catches up.
@@ -185,7 +187,8 @@ Compose defaults to the replay. To use live data every time, copy
 [Record live data](#record-live-data).
 
 - [`config/collector.toml`](config/collector.toml): symbols, streams, Kafka topics
-  and brokers, WebSocket URL, reconnect backoff, and metrics port.
+  and brokers, WebSocket URL, reconnect backoff, metrics port, and the
+  [trade backfill](#trade-backfill) with its REST URL.
 - [`config/processor.toml`](config/processor.toml): Kafka brokers and topics,
   PostgreSQL URL, batch size, and metrics port.
 - Environment variables override the files: `COLLECTOR__` or `PROCESSOR__` plus the
@@ -194,7 +197,8 @@ Compose defaults to the replay. To use live data every time, copy
   `METRICS_PORT` and `TLS_CA_FILE`. Change the port on your machine with
   `POSTGRES_HOST_PORT`, `KAFKA_HOST_PORT`, `COLLECTOR_HOST_PORT` or
   `PROCESSOR_HOST_PORT`.
-- `COLLECTOR__TLS_CA_FILE` names a PEM file with extra certificates to trust.
+- `COLLECTOR__TLS_CA_FILE` names a PEM file with extra certificates to trust, for the
+  WebSocket and the REST API.
 
 ### Streams
 
@@ -220,6 +224,41 @@ above, or symbols times kinds is more than 1024 (the most that Binance takes on 
 connection). Other kinds, such as `aggTrade` or `kline_1m`, have other fields and
 would need new types in [`crates/shared/src/types.rs`](crates/shared/src/types.rs).
 
+### Trade backfill
+
+With `backfill_trades = true` (or `COLLECTOR__BACKFILL_TRADES=true`), the collector
+fetches the trades of each hole that it finds in the trade ids of a symbol, on an open
+connection or across a reconnect. It asks Binance's REST API at `binance_rest_url`
+(default `https://api.binance.com`) with `GET /api/v3/historicalTrades`, which needs
+no API key, and sends the trades to `crypto.trades` like the ones from the WebSocket.
+It is off by default. Turn it on with live data only: the replay's trades are made up.
+
+- One request fetches up to 1,000 trades and costs 25 of the request weight that
+  Binance allows one IP address in a minute, 6,000 when this was written. The
+  collector uses a fifth of that, one request every 1.25 seconds, so that other
+  programs on the same address keep room. After a 429 or 418 answer it waits as long
+  as Binance asks in `Retry-After`, or a minute.
+- Holes are filled one after the other, in the order they were found. A hole of more
+  than 100,000 trades (100 requests, about two minutes) is not fetched, and neither
+  is a hole found while 1,000 others wait.
+- A request that fails, or that brings no new trades, is tried again after 1, 2 and
+  4 seconds. Then the rest of the hole is given up. Failed requests count in
+  `errors_total`.
+- Each hole is logged when it is filled, for example
+  `Filled the gap in trades of BTCUSDT: 2 trades fetched, 3 to 4`, or when it is not
+  filled completely, for example
+  `Gap in trades of BTCUSDT not filled, 7 to 200006: more than 100000 trades`. Those
+  count in `trade_gaps_not_filled_total`.
+- A trade can reach Kafka twice, from the WebSocket and from the backfill. The
+  database keeps one row per symbol and trade id, so it is stored once.
+- REST gives no event time (`E`), so `store_lag_seconds` counts a fetched trade from
+  its trade time: it shows how late the trade was stored.
+- Holes while the collector was stopped are not found (see the gap counters under
+  [Metrics](#metrics)), so they are not fetched.
+- `binance_rest_url` must be reachable. Binance refuses some countries, as for the
+  WebSocket. Its market-data address, `https://data-api.binance.vision`, does not
+  serve this request.
+
 ### Metrics
 
 Prometheus-format metrics are served on `http://localhost:9090/metrics`
@@ -236,6 +275,8 @@ a program starts.
 | `trade_ids_missed_total` | collector | `symbol`, `across_reconnect` | Trade ids in those holes. |
 | `depth_update_gaps_total` | collector | `stream`, `across_reconnect` | Holes in the update ids of an order-book stream: an update whose first id `U` is more than the last id `u` of the update before it plus 1. |
 | `depth_update_ids_missed_total` | collector | `stream`, `across_reconnect` | Update ids in those holes. |
+| `trades_backfilled_total` | collector | `symbol` | Trades fetched over REST by the [trade backfill](#trade-backfill) and handed to Kafka. Not counted in `messages_processed_total`. |
+| `trade_gaps_not_filled_total` | collector | `symbol` | Holes in the trade ids that the trade backfill did not fill completely: too large, too many waiting, or Binance did not send every trade. Always 0 while the backfill is off. |
 | `id_resets_total` | collector | `kind` (`trade`, `depth`) | Ids that jumped by more than one billion, forward or back. Not counted as gaps. |
 | `events_not_checked_total` | collector | `kind`, `reason` | Events that were not checked for gaps. `reason` is `unexpected_stream` (a symbol or stream that the collector did not ask for) or `first_id_after_last` (an order-book update whose `U` is larger than its `u`). |
 | `receive_lag_seconds` | collector | `kind` (`trade`, `depth`) | Histogram: from the exchange's event time (`E`) to the moment the collector read the event. |
@@ -265,7 +306,8 @@ About the gap counters:
   right ones counts two resets. For scale: the busiest rate in the recording in
   [Disk use](#disk-use-and-kafka-retention) was about 11,700 trades a minute for one
   symbol, about 17 million trade ids a day.
-- Nothing fetches the missing events.
+- Nothing fetches missing order-book updates. Missing trades are fetched only by the
+  [trade backfill](#trade-backfill), which is off by default.
 
 The lag histograms compare the exchange's clock with this machine's clock, so a
 clock that is off makes them wrong by the same amount. A lag below 0 counts as 0.
@@ -276,8 +318,9 @@ The processor's `/health` answers with status 503 when a message that it has rea
 waited more than 60 seconds to be stored. It does not notice that Kafka is down, and it
 does not answer while the database is being upgraded.
 
-The programs refuse settings that cannot work: for example a delay of 0, a URL that is
-not `ws://` or `wss://`, a symbol that is not a plain name, or an empty topic.
+The programs refuse settings that cannot work: for example a delay of 0, a WebSocket
+URL that is not `ws://` or `wss://`, a symbol that is not a plain name, or an empty
+topic. With the trade backfill on, the REST URL must be `http://` or `https://`.
 
 Restart the processor after you delete and recreate a Kafka topic. It does not notice
 that the topic is a new one.
@@ -285,7 +328,11 @@ that the topic is a new one.
 ## What can be lost
 
 - **Between Binance and Kafka, events can be lost.**
-  - Events sent while the collector is stopped or disconnected are not fetched later.
+  - Events sent while the collector is stopped are not fetched later. Of the events
+    sent while it is disconnected, only trades are fetched, and only with the
+    [trade backfill](#trade-backfill) on. It gives up on holes that are too large or
+    that Binance does not serve; each of those counts in
+    `trade_gaps_not_filled_total`.
   - An event that Kafka does not accept within 30 seconds is dropped. Up to 100,000
     events wait in memory. When that queue is full, each new event waits up to
     5 seconds for room and is then dropped.
