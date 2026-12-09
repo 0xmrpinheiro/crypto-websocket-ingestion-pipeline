@@ -1,14 +1,16 @@
+use crate::backfill::{Backfill, Hole, Timing, MAX_TRADES};
 use crate::config::CollectorConfig;
 use crate::connection::ConnectionManager;
 use crate::continuity::{Continuity, Finding, Gap, Reset, SkipReason, Skipped};
 use crate::publisher::Publisher;
 use crate::tls::client_config;
 use anyhow::Context;
-use crypto_shared::{lag_seconds, Metrics, NormalizedMessage};
+use crypto_shared::{lag_seconds, Metrics, NormalizedMessage, Trade};
 use futures::{stream::StreamExt, SinkExt};
 use prometheus::{HistogramVec, IntCounterVec};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
+use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::tungstenite::http::Uri;
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -23,6 +25,8 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 const STREAM_KINDS: [&str; 5] = ["trade", "aggTrade", "depth", "depth@100ms", "kline_1m"];
 /// Binance takes at most this many streams on one connection.
 const MAX_STREAMS: usize = 1024;
+/// The most holes in the trade ids that may wait to be filled.
+const BACKFILL_QUEUE: usize = 1000;
 
 /// What the collector measures beyond the shared counters.
 struct StreamMetrics {
@@ -35,6 +39,8 @@ struct StreamMetrics {
     not_checked: IntCounterVec,
     id_resets: IntCounterVec,
     receive_lag: HistogramVec,
+    trades_backfilled: IntCounterVec,
+    trade_gaps_not_filled: IntCounterVec,
 }
 
 impl StreamMetrics {
@@ -85,6 +91,16 @@ impl StreamMetrics {
                 "receive_lag_seconds",
                 "Seconds from the exchange's event time to receiving the event",
             )?,
+            trades_backfilled: metrics.counter_vec(
+                "trades_backfilled_total",
+                "Trades fetched over REST to fill a hole in the trade ids",
+                &["symbol"],
+            )?,
+            trade_gaps_not_filled: metrics.counter_vec(
+                "trade_gaps_not_filled_total",
+                "Holes in the trade ids that the backfill could not fill completely",
+                &["symbol"],
+            )?,
         };
         // Show zeros for the streams that are read, before anything happens.
         let reads_agg_trades = streams.iter().any(|stream| stream.ends_with("@aggTrade"));
@@ -108,6 +124,11 @@ impl StreamMetrics {
                     this.depth_gaps.with_label_values(&[stream, across]);
                     this.depth_ids_missed.with_label_values(&[stream, across]);
                 }
+            }
+            if let Some(symbol) = stream.strip_suffix("@trade") {
+                let symbol = symbol.to_uppercase();
+                this.trades_backfilled.with_label_values(&[&symbol]);
+                this.trade_gaps_not_filled.with_label_values(&[&symbol]);
             }
         }
         Ok(this)
@@ -134,6 +155,10 @@ pub struct Collector {
     continuity: Mutex<Continuity>,
     tls: Arc<rustls::ClientConfig>,
     ws_url: String,
+    /// Where holes in the trade ids go to be filled, when `backfill_trades` is on.
+    holes: Option<mpsc::Sender<Hole>>,
+    /// What [`Self::run`] starts the filling with.
+    backfill: Mutex<Option<(Backfill, mpsc::Receiver<Hole>)>>,
 }
 
 impl Collector {
@@ -148,6 +173,19 @@ impl Collector {
         let publisher = Publisher::new(&config.kafka_brokers.join(","), metrics.clone())?;
         let tls = Arc::new(client_config(config.tls_ca_file.as_deref())?);
         let stream_metrics = StreamMetrics::new(&metrics, &streams)?;
+        let (holes, backfill) = if config.backfill_trades {
+            let url = &config.binance_rest_url;
+            anyhow::ensure!(
+                is_http_url(url),
+                "binance_rest_url must be http://host or https://host, not {url:?}"
+            );
+            let tls = client_config(config.tls_ca_file.as_deref())?;
+            let backfill = Backfill::new(url, tls, metrics.clone(), Timing::default())?;
+            let (sender, receiver) = mpsc::channel(BACKFILL_QUEUE);
+            (Some(sender), Some((backfill, receiver)))
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             config,
@@ -158,10 +196,17 @@ impl Collector {
             continuity: Mutex::new(Continuity::new(&streams)),
             tls,
             ws_url,
+            holes,
+            backfill: Mutex::new(backfill),
         })
     }
 
     pub async fn run(self: Arc<Self>) -> anyhow::Result<()> {
+        let backfill = self.backfill.lock().expect("not poisoned").take();
+        if let Some((backfill, holes)) = backfill {
+            info!("Trades missing in a hole are fetched from {}", self.config.binance_rest_url);
+            tokio::spawn(self.clone().fill_holes(backfill, holes));
+        }
         info!("Connecting to Binance WebSocket: {}", self.ws_url);
 
         loop {
@@ -236,7 +281,10 @@ impl Collector {
                 self.stream_metrics.receive_lag.with_label_values(&[msg.kind()]).observe(lag);
                 let finding = self.continuity.lock().expect("not poisoned").check(&msg);
                 match finding {
-                    Some(Finding::Gap(gap)) => self.report(&gap),
+                    Some(Finding::Gap(gap)) => {
+                        self.report(&gap);
+                        self.queue_backfill(&gap);
+                    }
                     Some(Finding::Reset(reset)) => self.report_reset(&reset),
                     Some(Finding::Skipped(skipped)) => self.report_skipped(&skipped),
                     None => {}
@@ -257,7 +305,7 @@ impl Collector {
         }
     }
 
-    /// Gaps are counted and logged. Nothing fetches the missing events.
+    /// Gaps are counted and logged. Missing trades are fetched only by the backfill.
     fn report(&self, gap: &Gap) {
         self.stream_metrics.count(gap);
         let (what, ids) = match gap.kind {
@@ -304,6 +352,65 @@ impl Collector {
             SkipReason::FirstIdAfterLast => {
                 warn!("Not checked for gaps: order-book update of {name:?} whose first id is after its last")
             }
+        }
+    }
+
+    /// Hand a hole in the trade ids to the backfill, when it is on.
+    fn queue_backfill(&self, gap: &Gap) {
+        let Some(holes) = &self.holes else { return };
+        if gap.kind != "trade" {
+            return;
+        }
+        let hole = Hole { symbol: gap.key.clone(), first: gap.expected, last: gap.received - 1 };
+        let refused = if hole.trades() > MAX_TRADES {
+            format!("more than {MAX_TRADES} trades")
+        } else {
+            match holes.try_send(hole.clone()) {
+                Ok(()) => return,
+                Err(TrySendError::Full(_)) => format!("{BACKFILL_QUEUE} holes are already waiting"),
+                Err(TrySendError::Closed(_)) => "the backfill has stopped".to_string(),
+            }
+        };
+        self.not_filled(&hole, &refused);
+    }
+
+    /// Fill the holes that [`Self::queue_backfill`] hands over, one after the other.
+    async fn fill_holes(self: Arc<Self>, mut backfill: Backfill, mut holes: mpsc::Receiver<Hole>) {
+        while let Some(hole) = holes.recv().await {
+            let filled = backfill.fill(&hole, |trade| self.publish_backfilled(trade)).await;
+            let (symbol, first, last) = (&hole.symbol, hole.first, hole.last);
+            match filled.missing {
+                None => info!(
+                    "Filled the gap in trades of {symbol}: {} trades fetched, {first} to {last}",
+                    filled.fetched
+                ),
+                Some(reason) => {
+                    let fetched = format!("{} of {} trades fetched", filled.fetched, hole.trades());
+                    self.not_filled(&hole, &format!("{fetched}; {reason}"));
+                }
+            }
+        }
+    }
+
+    fn not_filled(&self, hole: &Hole, reason: &str) {
+        self.stream_metrics.trade_gaps_not_filled.with_label_values(&[&hole.symbol]).inc();
+        warn!(
+            "Gap in trades of {} not filled, {} to {}: {reason}",
+            hole.symbol, hole.first, hole.last
+        );
+    }
+
+    /// Send a trade fetched over REST to Kafka, like one from the WebSocket.
+    async fn publish_backfilled(&self, trade: Trade) {
+        let symbol = trade.symbol.clone();
+        let msg = NormalizedMessage::Trade(trade);
+        if self.publisher.confirmed(&msg.id()) {
+            return;
+        }
+        self.stream_metrics.trades_backfilled.with_label_values(&[&symbol]).inc();
+        if let Err(error) = self.publish_to_kafka(&msg).await {
+            warn!("Cannot send a fetched trade to Kafka: {error:#}");
+            self.metrics.increment_errors();
         }
     }
 
@@ -407,12 +514,21 @@ fn combined_stream_url(base_url: &str, streams: &[String]) -> anyhow::Result<Str
 }
 
 fn is_websocket_url(url: &str) -> bool {
+    is_base_url(url, ["ws", "wss"])
+}
+
+fn is_http_url(url: &str) -> bool {
+    is_base_url(url, ["http", "https"])
+}
+
+/// A URL with one of these schemes and a host, and without a query or fragment.
+fn is_base_url(url: &str, schemes: [&str; 2]) -> bool {
     let Ok(uri) = url.parse::<Uri>() else { return false };
     let Some(authority) = uri.authority() else { return false };
     let host = authority.host();
     // `port()` is also empty for a port that is too large.
     let has_bad_port = authority.port_u16().is_none() && authority.as_str().len() != host.len();
-    matches!(uri.scheme_str(), Some("ws" | "wss"))
+    uri.scheme_str().is_some_and(|scheme| schemes.contains(&scheme))
         && !host.is_empty()
         && !has_bad_port
         && uri.query().is_none()
@@ -520,5 +636,26 @@ mod tests {
         for base in ["ws://localhost:8080", "wss://example/path", "ws://[::1]:80", "ws://[::1]"] {
             assert!(combined_stream_url(base, &list(&["btcusdt@trade"])).is_ok(), "{base}");
         }
+    }
+
+    #[test]
+    fn checks_the_rest_url_only_when_the_backfill_is_on() {
+        for url in ["https://api.binance.com", "http://127.0.0.1:8080/", "https://example/path"] {
+            assert!(is_http_url(url), "{url}");
+        }
+        for url in ["wss://api.binance.com", "api.binance.com", "", "https://", "https://x?y=1"] {
+            assert!(!is_http_url(url), "{url}");
+        }
+
+        let config = CollectorConfig::from_file("../../config/collector.toml").unwrap();
+        let bad = CollectorConfig { binance_rest_url: "ftp://example".to_string(), ..config };
+        let manager = || ConnectionManager::new(bad.clone());
+        let new = |config| Collector::new(config, manager(), Metrics::new().unwrap());
+        assert!(new(bad.clone()).is_ok());
+        let error = new(CollectorConfig { backfill_trades: true, ..bad.clone() }).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            r#"binance_rest_url must be http://host or https://host, not "ftp://example""#
+        );
     }
 }

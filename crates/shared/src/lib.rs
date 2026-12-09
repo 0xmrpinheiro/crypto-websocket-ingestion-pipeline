@@ -14,6 +14,7 @@ pub use http::router;
 pub use metrics::{lag_seconds, Metrics, LAG_BUCKETS};
 pub use shutdown::shutdown_signal;
 pub use types::{
-    AggTrade, BinanceAggTrade, BinanceKline, BinanceKlineData, BinanceOrderBook, BinanceStreamData,
-    BinanceStreamEvent, BinanceTrade, Kline, NormalizedMessage, OrderBookUpdate, OrderLevel, Trade,
+    AggTrade, BinanceAggTrade, BinanceKline, BinanceKlineData, BinanceOrderBook, BinanceRestTrade,
+    BinanceStreamData, BinanceStreamEvent, BinanceTrade, Kline, NormalizedMessage, OrderBookUpdate,
+    OrderLevel, Trade,
 };

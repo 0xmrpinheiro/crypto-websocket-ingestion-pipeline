@@ -61,7 +61,9 @@ impl Publisher {
             .set("bootstrap.servers", brokers)
             .set("message.timeout.ms", "30000")
             .set("enable.idempotence", "true")
-            .set("compression.codec", "snappy")
+            // LZ4 is in every librdkafka build. Snappy is not: built with MSVC on
+            // Windows, librdkafka leaves it out and refuses this setting.
+            .set("compression.codec", "lz4")
             .set("batch.size", "10000")
             .create_with_context(deliveries)?;
         Ok(Self { producer })

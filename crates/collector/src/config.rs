@@ -28,9 +28,15 @@ pub struct CollectorConfig {
     pub stale_after_ms: u64,
     pub metrics_port: u16,
     pub log_level: String,
-    /// PEM file with extra certificates to trust for `wss://`. Optional.
+    /// PEM file with extra certificates to trust for `wss://` and `https://`. Optional.
     #[serde(default)]
     pub tls_ca_file: Option<PathBuf>,
+    /// Fetch the trades of each hole in the trade ids over REST. Off by default.
+    #[serde(default)]
+    pub backfill_trades: bool,
+    /// Binance's REST API, which `backfill_trades` uses.
+    #[serde(default = "default_rest_url")]
+    pub binance_rest_url: String,
 }
 
 fn default_agg_trades_topic() -> String {
@@ -43,6 +49,10 @@ fn default_klines_topic() -> String {
 
 fn default_streams() -> Vec<String> {
     vec!["depth@100ms".to_string(), "trade".to_string()]
+}
+
+fn default_rest_url() -> String {
+    "https://api.binance.com".to_string()
 }
 
 fn default_stale_after_ms() -> u64 {
@@ -104,6 +114,8 @@ mod tests {
         let good = CollectorConfig::from_file("../../config/collector.toml").unwrap();
         assert!(good.check().is_ok());
         assert_eq!(good.streams, default_streams());
+        assert!(!good.backfill_trades);
+        assert_eq!(good.binance_rest_url, default_rest_url());
         for bad in [
             CollectorConfig { reconnect_base_delay_ms: 0, ..good.clone() },
             CollectorConfig { reconnect_max_delay_ms: 0, ..good.clone() },
