@@ -74,7 +74,7 @@ services:
     <<: *pipeline
     command: [replay_ws]
     environment:
-      # Made-up events instead of the two fixtures. See "Volume test" in the README.
+      # Made-up events instead of the fixtures. See "Volume test" in the README.
       REPLAY_EVENTS:
       REPLAY_RATE:
       REPLAY_SEED:
@@ -96,6 +96,8 @@ services:
       COLLECTOR__STREAMS:
       COLLECTOR__KAFKA_TOPIC_ORDER_BOOKS:
       COLLECTOR__KAFKA_TOPIC_TRADES:
+      COLLECTOR__KAFKA_TOPIC_AGG_TRADES:
+      COLLECTOR__KAFKA_TOPIC_KLINES:
       COLLECTOR__RECONNECT_BASE_DELAY_MS:
       COLLECTOR__RECONNECT_MAX_DELAY_MS:
       COLLECTOR__STALE_AFTER_MS:
@@ -124,6 +126,8 @@ services:
       PROCESSOR__POSTGRES_URL: ${PROCESSOR__POSTGRES_URL:-postgresql://postgres:password@postgres:5432/crypto}
       PROCESSOR__KAFKA_TOPIC_ORDER_BOOKS:
       PROCESSOR__KAFKA_TOPIC_TRADES:
+      PROCESSOR__KAFKA_TOPIC_AGG_TRADES:
+      PROCESSOR__KAFKA_TOPIC_KLINES:
       PROCESSOR__KAFKA_TOPIC_DLQ:
       PROCESSOR__BATCH_SIZE:
       PROCESSOR__LOG_LEVEL:

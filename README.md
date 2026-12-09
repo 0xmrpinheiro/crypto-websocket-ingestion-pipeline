@@ -1,7 +1,8 @@
 # Crypto WebSocket Ingestion Pipeline
 
-A Rust pipeline that takes Binance Spot trades and order-book deltas from a
-WebSocket, publishes normalized events to Kafka, and writes them to PostgreSQL.
+A Rust pipeline that takes Binance Spot trades and order-book deltas (and, if you
+choose, aggregate trades and one-minute candles) from a WebSocket, publishes
+normalized events to Kafka, and writes them to PostgreSQL.
 The Docker Compose demo replays two bundled events, so you can verify the full
 pipeline without an exchange connection or API key.
 
@@ -28,15 +29,16 @@ Local WebSocket replay or Binance Spot -> Rust collector -> Kafka -> Rust proces
 - Getting events from Binance into Kafka is best effort. Events can be lost on
   the way, for example while the collector is stopped or reconnecting. See
   [What can be lost](#what-can-be-lost).
-- The collector counts the holes it sees in trade ids and order-book update ids,
-  logs them and shows them in [`/metrics`](#metrics). It can fetch the missing
-  trades over Binance's REST API, if you turn that on: see
-  [Trade backfill](#trade-backfill). It never fills holes in order-book updates.
+- The collector counts the holes it sees in trade ids, aggregate trade ids and
+  order-book update ids, logs them and shows them in [`/metrics`](#metrics). It can
+  fetch the missing trades over Binance's REST API, if you turn that on: see
+  [Trade backfill](#trade-backfill). It never fills holes in aggregate trades or
+  order-book updates.
 - From Kafka into PostgreSQL it is at least once, and each event is stored once.
 - It does not fetch an order-book snapshot over REST and does not rebuild the
   order book. Order-book rows are deltas. After a gap, nothing catches up.
-- It reads one exchange (Binance Spot): trades and order-book deltas, for the
-  symbols you choose. See [Streams](#streams).
+- It reads one exchange (Binance Spot): trades, aggregate trades, one-minute
+  candles and order-book deltas, for the symbols you choose. See [Streams](#streams).
 - The Compose stack is for development: one Kafka broker, demo passwords, no
   authentication. It is not a production deployment.
 
@@ -208,8 +210,10 @@ kind for every symbol, on one connection. The kinds are:
 | Kind          | Binance stream             | Goes to                                    |
 |---------------|----------------------------|--------------------------------------------|
 | `trade`       | `<symbol>@trade`           | `crypto.trades`, table `trades`            |
+| `aggTrade`    | `<symbol>@aggTrade`        | `crypto.agg_trades`, table `agg_trades`    |
 | `depth`       | `<symbol>@depth`, each 1 s | `crypto.order_books`, table `order_books`  |
 | `depth@100ms` | `<symbol>@depth@100ms`     | `crypto.order_books`, table `order_books`  |
+| `kline_1m`    | `<symbol>@kline_1m`        | `crypto.klines`, table `klines`            |
 
 The default is `depth@100ms` and `trade`. For example, trades only, for three
 symbols:
@@ -218,11 +222,26 @@ symbols:
 COLLECTOR__SYMBOLS=btcusdt,ethusdt,solusdt COLLECTOR__STREAMS=trade docker compose up -d --no-build
 ```
 
-Names are trimmed and lowercased, and a repeated name is read once. The collector
-does not start, and says why, when a list is empty, a kind is not one of the three
-above, or symbols times kinds is more than 1024 (the most that Binance takes on one
-connection). Other kinds, such as `aggTrade` or `kline_1m`, have other fields and
-would need new types in [`crates/shared/src/types.rs`](crates/shared/src/types.rs).
+- An aggregate trade (`aggTrade`) combines the trades of one taker order at one
+  price; its row names the first and last trade id. Binance numbers the aggregate
+  trades of each symbol 1, 2, 3, ... like trades, and the collector checks them for
+  gaps in the same way.
+- A candle (`kline_1m`) sums up one minute: open, high, low and close price, volumes
+  and number of trades. Binance sends the open candle again when it changes, up to
+  every 2 seconds, and once more when it closes. Kafka gets each of these; the table
+  `klines` gets only the closed candle, one row per symbol and minute. Its
+  `event_time` is the start of the minute. A minute without trades has trade ids
+  of -1. Candles are not checked for gaps.
+- The replay sends the events in [`fixtures/`](fixtures/) of the streams it is asked
+  for: with the default kinds one trade and one order-book update of BTCUSDT, with
+  `aggTrade` and `kline_1m` also an aggregate trade and a closed candle.
+
+Names are trimmed, and a repeated name is read once. Symbols are lowercased; kinds
+may be written in any case and are sent to Binance as in the table (it ignores
+`aggtrade`). The collector does not start, and says why, when a list is empty, a kind
+is not one of the five above, or symbols times kinds is more than 1024 (the most that
+Binance takes on one connection). Other kinds, such as `bookTicker`, have other fields
+and would need new types in [`crates/shared/src/types.rs`](crates/shared/src/types.rs).
 
 ### Trade backfill
 
@@ -273,14 +292,16 @@ a program starts.
 | `reconnect_count` | both | | Times the collector lost its WebSocket connection and tried again. Always 0 in the processor. |
 | `trade_id_gaps_total` | collector | `symbol`, `across_reconnect` | Holes in the trade ids of a symbol. |
 | `trade_ids_missed_total` | collector | `symbol`, `across_reconnect` | Trade ids in those holes. |
+| `agg_trade_id_gaps_total` | collector | `symbol`, `across_reconnect` | Holes in the aggregate trade ids of a symbol. |
+| `agg_trade_ids_missed_total` | collector | `symbol`, `across_reconnect` | Aggregate trade ids in those holes. |
 | `depth_update_gaps_total` | collector | `stream`, `across_reconnect` | Holes in the update ids of an order-book stream: an update whose first id `U` is more than the last id `u` of the update before it plus 1. |
 | `depth_update_ids_missed_total` | collector | `stream`, `across_reconnect` | Update ids in those holes. |
 | `trades_backfilled_total` | collector | `symbol` | Trades fetched over REST by the [trade backfill](#trade-backfill) and handed to Kafka. Not counted in `messages_processed_total`. |
 | `trade_gaps_not_filled_total` | collector | `symbol` | Holes in the trade ids that the trade backfill did not fill completely: too large, too many waiting, or Binance did not send every trade. Always 0 while the backfill is off. |
-| `id_resets_total` | collector | `kind` (`trade`, `depth`) | Ids that jumped by more than one billion, forward or back. Not counted as gaps. |
+| `id_resets_total` | collector | `kind` (`trade`, `aggTrade`, `depth`) | Ids that jumped by more than one billion, forward or back. Not counted as gaps. |
 | `events_not_checked_total` | collector | `kind`, `reason` | Events that were not checked for gaps. `reason` is `unexpected_stream` (a symbol or stream that the collector did not ask for) or `first_id_after_last` (an order-book update whose `U` is larger than its `u`). |
-| `receive_lag_seconds` | collector | `kind` (`trade`, `depth`) | Histogram: from the exchange's event time (`E`) to the moment the collector read the event. |
-| `store_lag_seconds` | processor | `kind` | Histogram: from the exchange's event time to the database commit that stored the event. Events that were already stored are not counted. |
+| `receive_lag_seconds` | collector | `kind` (`trade`, `aggTrade`, `depth`, `kline`) | Histogram: from the exchange's event time (`E`) to the moment the collector read the event. |
+| `store_lag_seconds` | processor | `kind` | Histogram: from the exchange's event time to the database commit that stored the event. Events that were already stored are not counted, nor candles that are not closed yet. |
 
 About the gap counters:
 
@@ -306,8 +327,9 @@ About the gap counters:
   right ones counts two resets. For scale: the busiest rate in the recording in
   [Disk use](#disk-use-and-kafka-retention) was about 11,700 trades a minute for one
   symbol, about 17 million trade ids a day.
-- Nothing fetches missing order-book updates. Missing trades are fetched only by the
-  [trade backfill](#trade-backfill), which is off by default.
+- Nothing fetches missing order-book updates, aggregate trades or candles. Missing
+  trades are fetched only by the [trade backfill](#trade-backfill), which is off by
+  default.
 
 The lag histograms compare the exchange's clock with this machine's clock, so a
 clock that is off makes them wrong by the same amount. A lag below 0 counts as 0.
@@ -341,8 +363,9 @@ that the topic is a new one.
   event is stored once, or goes to the topic `crypto.dlq` if it cannot be stored. Only
   then is it marked as read. After a crash the processor may read some events again,
   and the database skips the ones it already has. Two trades are the same when symbol
-  and trade id match; two order-book updates when stream and final update id match. The
-  first one is kept.
+  and trade id match; two aggregate trades when symbol and aggregate trade id match; two
+  order-book updates when stream and final update id match; two candles when symbol,
+  interval and open time match. The first one is kept.
 - **While PostgreSQL or `crypto.dlq` is not available**, the processor keeps trying. It
   stops reading from Kafka after about ten batches and goes on when it can.
 
@@ -379,7 +402,9 @@ Kafka deletes whole segment files, never single events:
 So, unless the size limit comes first, Kafka keeps each event for at least 72 hours,
 and for about 96 hours at most on a topic that gets events all the time. A topic that
 gets no new events at all keeps its last file. A partition can hold up to 100 MiB
-more than the size limit. With three topics, Kafka needs at most about 7 GB.
+more than the size limit. With five topics, Kafka needs at most about 11 GB. A topic
+that gets no events takes almost no space, such as `crypto.klines` while the
+collector does not read `kline_1m`.
 
 The processor must store events before Kafka deletes them: if PostgreSQL is down for
 longer than Kafka keeps the events, they are lost. The broker reads these settings
@@ -391,6 +416,8 @@ when it starts, so run `docker compose up -d` again after you change them.
 docker compose exec -T postgres psql -U postgres -d crypto -c "DELETE FROM trades WHERE event_time < now() - interval '7 days'"
 docker compose exec -T postgres psql -U postgres -d crypto -c "DELETE FROM order_books WHERE event_time < now() - interval '7 days'"
 ```
+
+The same works for `agg_trades` and `klines`.
 
 PostgreSQL reuses the freed space for new rows; the files on disk mostly stay as
 large as they were. It also keeps up to about 1 GB of write-ahead log
@@ -581,7 +608,11 @@ The processor updates the database when it starts. From an earlier version it:
   price or quantity is not a plain decimal number (for example empty, `1,5` or `NaN`)
   or is very long. A row of either kind does not fit if PostgreSQL cannot hold its time
   or if a name has more than 200 bytes. Prices inside order books are not checked;
-- drops the table `dead_letter_queue`, which no version has used.
+- drops the table `dead_letter_queue`, which no version has used;
+- adds the empty tables `agg_trades` and `klines`. From 0.1.0, this is the only change.
+
+The processor also reads the Kafka topics `crypto.agg_trades` and `crypto.klines`.
+Compose creates them; with your own Kafka, create them before the processor starts.
 
 With millions of rows this takes a while, and Docker shows the processor as unhealthy
 until it is done. Three million trades took about 30 seconds.

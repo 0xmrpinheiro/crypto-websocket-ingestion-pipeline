@@ -36,7 +36,9 @@ pub async fn connect(url: &str) -> anyhow::Result<PgPool> {
 #[derive(Debug, Default, PartialEq)]
 pub struct Written {
     pub trades: u64,
+    pub agg_trades: u64,
     pub order_books: u64,
+    pub klines: u64,
     /// Index and error of each message that PostgreSQL cannot store.
     pub rejected: Vec<(usize, String)>,
     /// Index of each message that was stored now, and not before.
@@ -47,17 +49,25 @@ impl Written {
     fn add(&mut self, index: usize, message: &NormalizedMessage, rows: u64) {
         match message {
             NormalizedMessage::Trade(_) => self.trades += rows,
+            NormalizedMessage::AggTrade(_) => self.agg_trades += rows,
             NormalizedMessage::OrderBook(_) => self.order_books += rows,
+            NormalizedMessage::Kline(_) => self.klines += rows,
         }
         if rows > 0 {
             self.stored.push(index);
         }
     }
+
+    /// Rows stored now, of every kind.
+    pub fn rows(&self) -> u64 {
+        self.trades + self.agg_trades + self.order_books + self.klines
+    }
 }
 
 /// Store all messages in one transaction. A bad row does not affect the others.
 ///
-/// After an error the same call can be repeated: rows already stored are skipped.
+/// After an error the same call can be repeated: rows already stored are skipped. So is
+/// a candle whose open time is stored already, so pass only closed candles.
 pub async fn write(pool: &PgPool, messages: &[&NormalizedMessage]) -> sqlx::Result<Written> {
     let mut connection = pool.acquire().await?;
     let result = match write_together(&mut connection, messages).await {
@@ -146,6 +156,49 @@ async fn insert(connection: &mut PgConnection, message: &NormalizedMessage) -> s
         .bind(book.final_update_id as i64)
         .bind(sqlx::types::Json(&book.bids))
         .bind(sqlx::types::Json(&book.asks)),
+        NormalizedMessage::AggTrade(trade) => sqlx::query(
+            r#"
+            INSERT INTO agg_trades (stream_id, symbol, agg_trade_id, price, quantity, first_trade_id, last_trade_id, timestamp, is_buyer_maker)
+            VALUES ($1, $2, $3, $4::text::numeric, $5::text::numeric, $6, $7, $8, $9)
+            ON CONFLICT (symbol, agg_trade_id) DO NOTHING
+            "#,
+        )
+        .bind(&trade.stream_id)
+        .bind(&trade.symbol)
+        .bind(trade.agg_trade_id as i64)
+        .bind(&trade.price)
+        .bind(&trade.quantity)
+        .bind(trade.first_trade_id as i64)
+        .bind(trade.last_trade_id as i64)
+        .bind(trade.timestamp)
+        .bind(trade.is_buyer_maker),
+        NormalizedMessage::Kline(kline) => sqlx::query(
+            r#"
+            INSERT INTO klines (stream_id, symbol, "interval", open_time, close_time, open, high, low, close,
+                                volume, quote_volume, taker_buy_volume, taker_buy_quote_volume,
+                                trade_count, first_trade_id, last_trade_id)
+            VALUES ($1, $2, $3, $4, $5, $6::text::numeric, $7::text::numeric, $8::text::numeric,
+                    $9::text::numeric, $10::text::numeric, $11::text::numeric, $12::text::numeric,
+                    $13::text::numeric, $14, $15, $16)
+            ON CONFLICT (symbol, "interval", open_time) DO NOTHING
+            "#,
+        )
+        .bind(&kline.stream_id)
+        .bind(&kline.symbol)
+        .bind(&kline.interval)
+        .bind(kline.open_time)
+        .bind(kline.close_time)
+        .bind(&kline.open)
+        .bind(&kline.high)
+        .bind(&kline.low)
+        .bind(&kline.close)
+        .bind(&kline.volume)
+        .bind(&kline.quote_volume)
+        .bind(&kline.taker_buy_volume)
+        .bind(&kline.taker_buy_quote_volume)
+        .bind(kline.trade_count as i64)
+        .bind(kline.first_trade_id)
+        .bind(kline.last_trade_id),
     };
     Ok(in_time(query.execute(connection)).await?.rows_affected())
 }
@@ -171,7 +224,7 @@ mod tests {
 
     #[test]
     fn embedded_migrations_have_no_carriage_returns() {
-        assert_eq!(MIGRATOR.iter().count(), 2);
+        assert_eq!(MIGRATOR.iter().count(), 3);
         for migration in MIGRATOR.iter() {
             assert!(!migration.sql.as_str().contains('\r'), "{}", migration.description);
         }

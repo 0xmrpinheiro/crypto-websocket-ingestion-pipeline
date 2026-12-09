@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{execute, text, trade, with_database};
+use common::{agg_trade, execute, kline, order_book, text, trade, with_database};
 use crypto_processor::{store, Processor, ProcessorConfig};
 use crypto_shared::{Metrics, NormalizedMessage};
 
@@ -20,6 +20,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
 const TRADES: &str = "crypto.trades";
+const AGG_TRADES: &str = "crypto.agg_trades";
+const ORDER_BOOKS: &str = "crypto.order_books";
+const KLINES: &str = "crypto.klines";
 const DLQ: &str = "crypto.dlq";
 
 struct Kafka {
@@ -30,7 +33,7 @@ struct Kafka {
 impl Kafka {
     fn start(partitions: i32) -> Self {
         let cluster = MockCluster::new(1).unwrap();
-        for topic in ["crypto.order_books", TRADES, DLQ] {
+        for topic in [ORDER_BOOKS, TRADES, AGG_TRADES, KLINES, DLQ] {
             cluster.create_topic(topic, partitions, 1).unwrap();
         }
         let producer = ClientConfig::new()
@@ -53,6 +56,13 @@ impl Kafka {
 
     async fn send(&self, partition: i32, key: &str, payload: &[u8]) {
         let record = FutureRecord::to(TRADES).partition(partition).key(key).payload(payload);
+        self.producer.send(record, Duration::from_secs(5)).await.unwrap();
+    }
+
+    /// Sends `message` to `topic` as the collector does.
+    async fn send_to(&self, topic: &str, message: &NormalizedMessage) {
+        let payload = serde_json::to_vec(message).unwrap();
+        let record = FutureRecord::to(topic).key(message.stream_id()).payload(&payload);
         self.producer.send(record, Duration::from_secs(5)).await.unwrap();
     }
 
@@ -104,8 +114,10 @@ impl Running {
     async fn start(kafka: &Kafka, url: &str) -> Self {
         let config = ProcessorConfig {
             kafka_brokers: vec![kafka.cluster.bootstrap_servers()],
-            kafka_topic_order_books: "crypto.order_books".to_string(),
+            kafka_topic_order_books: ORDER_BOOKS.to_string(),
             kafka_topic_trades: TRADES.to_string(),
+            kafka_topic_agg_trades: AGG_TRADES.to_string(),
+            kafka_topic_klines: KLINES.to_string(),
             kafka_topic_dlq: DLQ.to_string(),
             postgres_url: url.to_string(),
             metrics_port: 0,
@@ -371,6 +383,36 @@ async fn store_lag_counts_only_new_rows() {
         assert_eq!(store_lag_count(&processor.metrics, "trade"), 1);
         assert_eq!(store_lag_count(&processor.metrics, "depth"), 0);
 
+        processor.stop().await;
+        pool.close().await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs PostgreSQL in TEST_DATABASE_URL"]
+async fn stores_each_kind_in_its_table_and_only_closed_klines() {
+    with_database("processor_test_kinds", |url| async move {
+        let kafka = Kafka::start(1);
+        let pool = store::connect(&url).await.unwrap();
+        let minute = 1759999980000;
+        kafka.send_to(TRADES, &trade("KINDS", 1)).await;
+        kafka.send_to(AGG_TRADES, &agg_trade("KINDS", 1)).await;
+        kafka.send_to(ORDER_BOOKS, &order_book("kinds@depth", 1)).await;
+        // Binance sends a candle as it changes, then once more when it closes.
+        kafka.send_to(KLINES, &kline("KINDS", minute, 40, false)).await;
+        kafka.send_to(KLINES, &kline("KINDS", minute, 43, true)).await;
+        kafka.send_to(KLINES, &kline("KINDS", minute + 60_000, 2, false)).await;
+
+        let processor = Running::start(&kafka, &url).await;
+        processor.wait_for_messages(6).await;
+        let rows = "SELECT concat_ws('|', (SELECT count(*) FROM trades),
+                        (SELECT count(*) FROM agg_trades), (SELECT count(*) FROM order_books),
+                        (SELECT string_agg(trade_count::text, ',') FROM klines))";
+        wait_for("rows stored", async || text(&pool, rows).await == "1|1|1|43").await;
+        for (kind, count) in [("trade", 1), ("aggTrade", 1), ("depth", 1), ("kline", 1)] {
+            assert_eq!(store_lag_count(&processor.metrics, kind), count, "{kind}");
+        }
         processor.stop().await;
         pool.close().await;
     })

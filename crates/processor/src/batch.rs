@@ -110,6 +110,33 @@ fn validate(message: &NormalizedMessage) -> Result<(), String> {
                 check_decimal("level quantity", quantity)
             })
         }
+        NormalizedMessage::AggTrade(trade) => {
+            check_name("stream_id", &trade.stream_id)?;
+            check_name("symbol", &trade.symbol)?;
+            check_id("agg_trade_id", trade.agg_trade_id)?;
+            check_id("first_trade_id", trade.first_trade_id)?;
+            check_id("last_trade_id", trade.last_trade_id)?;
+            check_decimal("price", &trade.price)?;
+            check_decimal("quantity", &trade.quantity)
+        }
+        NormalizedMessage::Kline(kline) => {
+            check_name("stream_id", &kline.stream_id)?;
+            check_name("symbol", &kline.symbol)?;
+            check_name("interval", &kline.interval)?;
+            check_id("trade_count", kline.trade_count)?;
+            [
+                ("open", &kline.open),
+                ("high", &kline.high),
+                ("low", &kline.low),
+                ("close", &kline.close),
+                ("volume", &kline.volume),
+                ("quote_volume", &kline.quote_volume),
+                ("taker_buy_volume", &kline.taker_buy_volume),
+                ("taker_buy_quote_volume", &kline.taker_buy_quote_volume),
+            ]
+            .into_iter()
+            .try_for_each(|(name, value)| check_decimal(name, value))
+        }
     }
 }
 
@@ -234,6 +261,69 @@ mod tests {
             let reason = book(change).unwrap_err();
             assert!(reason.starts_with(start), "{start}: {reason}");
         }
+    }
+
+    /// Every field named here is refused when it holds `bad`, and named in the reason.
+    fn refuses_each(good: serde_json::Value, bad: &[(&str, serde_json::Value)]) {
+        assert!(decode(good.to_string().as_bytes()).is_ok(), "{good}");
+        let (kind, _) = good.as_object().unwrap().iter().next().unwrap();
+        for (field, value) in bad {
+            let mut json = good.clone();
+            json[kind][field] = value.clone();
+            let reason = decode(json.to_string().as_bytes()).unwrap_err();
+            assert!(reason.starts_with(field), "{field}: {reason}");
+        }
+    }
+
+    #[test]
+    fn checks_every_field_of_an_aggregate_trade() {
+        let good = serde_json::json!({ "AggTrade": {
+            "stream_id": "s", "symbol": "S", "agg_trade_id": 1, "price": "1.5", "quantity": "2",
+            "first_trade_id": 3, "last_trade_id": 4, "timestamp": 1, "is_buyer_maker": true,
+            "event_time": 1,
+        }});
+        let (too_large, long) = (serde_json::json!(u64::MAX), serde_json::json!("x".repeat(201)));
+        refuses_each(
+            good,
+            &[
+                ("agg_trade_id", too_large.clone()),
+                ("first_trade_id", too_large.clone()),
+                ("last_trade_id", too_large),
+                ("price", "1e5".into()),
+                ("quantity", "".into()),
+                ("symbol", long.clone()),
+                ("stream_id", long),
+            ],
+        );
+    }
+
+    #[test]
+    fn checks_every_field_of_a_kline() {
+        let good = serde_json::json!({ "Kline": {
+            "stream_id": "s", "symbol": "S", "interval": "1m", "open_time": 0, "close_time": 59999,
+            "open": "1", "high": "2", "low": "0.5", "close": "1.5", "volume": "10",
+            "quote_volume": "12.5", "taker_buy_volume": "4", "taker_buy_quote_volume": "5",
+            "trade_count": 7, "first_trade_id": -1, "last_trade_id": -1, "is_closed": true,
+            "event_time": 60000,
+        }});
+        let long = serde_json::json!("x".repeat(201));
+        refuses_each(
+            good,
+            &[
+                ("open", "-1".into()),
+                ("high", "NaN".into()),
+                ("low", "".into()),
+                ("close", "1,5".into()),
+                ("volume", "1e5".into()),
+                ("quote_volume", "Infinity".into()),
+                ("taker_buy_volume", ".5".into()),
+                ("taker_buy_quote_volume", "+1".into()),
+                ("trade_count", serde_json::json!(u64::MAX)),
+                ("interval", long.clone()),
+                ("symbol", long.clone()),
+                ("stream_id", long),
+            ],
+        );
     }
 
     #[test]

@@ -24,6 +24,11 @@ config = { workspace = true }
 axum = { workspace = true }
 prometheus = { workspace = true }
 
+# Its tests run with the others.
+[[example]]
+name = "replay_ws"
+test = true
+
 [dev-dependencies]
 rcgen = "0.14"
 # No provider feature here: it would reach the binary under test and hide a missing one.

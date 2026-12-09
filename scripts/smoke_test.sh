@@ -6,6 +6,8 @@ set -Eeuo pipefail
 cd -- "$(dirname -- "$0")/.."
 export COMPOSE_PROJECT_NAME="${SMOKE_PROJECT:-crypto-pipeline-smoke-$$-${RANDOM}}"
 export COLLECTOR__BINANCE_BASE_URL=ws://replay:8080
+# Every stream kind, so that the replay sends every fixture and each topic is read.
+export COLLECTOR__STREAMS=depth@100ms,trade,aggTrade,kline_1m
 # Other host ports than the demo, so both can run at the same time.
 export POSTGRES_HOST_PORT="${SMOKE_POSTGRES_PORT:-15432}" KAFKA_HOST_PORT="${SMOKE_KAFKA_PORT:-19092}"
 export COLLECTOR_HOST_PORT="${SMOKE_COLLECTOR_PORT:-19090}" PROCESSOR_HOST_PORT="${SMOKE_PROCESSOR_PORT:-19091}"
@@ -71,10 +73,10 @@ has_new_consumer() {
     id=$(consumer_id) && [[ "$id" != "$1" ]]
 }
 
-# Both topics are read and committed to the end.
+# All four topics are read and committed to the end.
 lag_is_zero() {
     group | awk '$2 ~ /^crypto\./ { seen++; if ($4 != $5 || $4 == "-") bad = 1 }
-                 END { exit bad || seen != 2 }'
+                 END { exit bad || seen != 4 }'
 }
 
 produce_trades() {
@@ -116,12 +118,14 @@ health_is() {
 
 replay_is_stored() {
     [[ "$(sql "SELECT symbol, trade_id, price, quantity, quote_quantity FROM trades WHERE stream_id = 'btcusdt@trade' AND trade_id = 424242")" == 'BTCUSDT|424242|65000.00|0.001|65' ]] \
-        && [[ "$(sql "SELECT symbol, first_update_id, final_update_id, bids->0->>'price', asks->0->>'quantity' FROM order_books WHERE stream_id = 'btcusdt@depth@100ms' AND final_update_id = 402")" == 'BTCUSDT|400|402|64999.00|0.021' ]]
+        && [[ "$(sql "SELECT symbol, first_update_id, final_update_id, bids->0->>'price', asks->0->>'quantity' FROM order_books WHERE stream_id = 'btcusdt@depth@100ms' AND final_update_id = 402")" == 'BTCUSDT|400|402|64999.00|0.021' ]] \
+        && [[ "$(sql "SELECT symbol, agg_trade_id, price, quantity, first_trade_id, last_trade_id FROM agg_trades WHERE stream_id = 'btcusdt@aggTrade'")" == 'BTCUSDT|212121|65000.00|0.003|424240|424242' ]] \
+        && [[ "$(sql "SELECT symbol, \"interval\", open_time, open, high, low, close, volume, trade_count FROM klines WHERE stream_id = 'btcusdt@kline_1m'")" == 'BTCUSDT|1m|1759999980000|64990.00|65010.00|64980.00|65000.00|1.250|43' ]]
 }
 
 stage_replay() {
     echo "== Replayed events reach PostgreSQL exactly once"
-    wait_for 120 "both rows stored" replay_is_stored
+    wait_for 120 "all four rows stored" replay_is_stored
     for service in "collector 9090" "processor 9091"; do
         # shellcheck disable=SC2086 # two arguments
         answer_has $service /metrics -ix 'content-type: text/plain; version=0.0.4' \
@@ -202,11 +206,13 @@ stage_settings() {
     local config
     config=$(COLLECTOR__SYMBOLS=solusdt COLLECTOR__LOG_LEVEL=debug PROCESSOR__BATCH_SIZE=7 \
         PROCESSOR__LOG_LEVEL=warn POSTGRES_HOST_PORT=25432 COLLECTOR__STREAMS=trade \
+        COLLECTOR__KAFKA_TOPIC_KLINES=candles PROCESSOR__KAFKA_TOPIC_AGG_TRADES=aggregates \
         REPLAY_EVENTS=9 KAFKA_RETENTION_HOURS=5 KAFKA_RETENTION_BYTES=1000 docker compose config)
     for text in 'COLLECTOR__SYMBOLS: solusdt' 'COLLECTOR__LOG_LEVEL: debug' \
         'PROCESSOR__BATCH_SIZE: "7"' 'PROCESSOR__LOG_LEVEL: warn' 'published: "25432"' \
-        'COLLECTOR__STREAMS: trade' 'REPLAY_EVENTS: "9"' 'KAFKA_LOG_RETENTION_HOURS: "5"' \
-        'KAFKA_LOG_RETENTION_BYTES: "1000"'; do
+        'COLLECTOR__STREAMS: trade' 'COLLECTOR__KAFKA_TOPIC_KLINES: candles' \
+        'PROCESSOR__KAFKA_TOPIC_AGG_TRADES: aggregates' 'REPLAY_EVENTS: "9"' \
+        'KAFKA_LOG_RETENTION_HOURS: "5"' 'KAFKA_LOG_RETENTION_BYTES: "1000"'; do
         grep -qF "$text" <<< "$config" || fail "not in the Compose configuration: $text"
     done
     # The running broker uses the retention that Compose sets by default.

@@ -1,8 +1,10 @@
 //! A WebSocket server that stands in for Binance.
 //!
-//! By default every connection gets the two events in `fixtures/`. With
-//! `REPLAY_EVENTS` set to more than 0, every connection gets that many made-up
-//! events instead (see `crypto_collector::synthetic`). Settings, all optional:
+//! By default every connection gets the events in `fixtures/` whose streams it asks
+//! for, as Binance does: with the collector's default settings, one trade and one
+//! order-book update. With `REPLAY_EVENTS` set to more than 0, every connection gets
+//! that many made-up events instead (see `crypto_collector::synthetic`). Settings,
+//! all optional:
 //!
 //! - `REPLAY_EVENTS`: how many made-up events to send. 0 sends the fixtures.
 //! - `REPLAY_RATE`: events per second. 0, the default, sends as fast as it can.
@@ -15,11 +17,16 @@ use futures::{SinkExt, StreamExt};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::Instant;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::{Bytes, Message};
-use tokio_tungstenite::{accept_async, WebSocketStream};
+use tokio_tungstenite::{accept_hdr_async, WebSocketStream};
 
-const TRADE: &str = include_str!("../../../fixtures/binance-trade.json");
-const DEPTH: &str = include_str!("../../../fixtures/binance-depth.json");
+const FIXTURES: [&str; 4] = [
+    include_str!("../../../fixtures/binance-trade.json"),
+    include_str!("../../../fixtures/binance-depth.json"),
+    include_str!("../../../fixtures/binance-aggtrade.json"),
+    include_str!("../../../fixtures/binance-kline.json"),
+];
 /// Messages written before the socket is flushed.
 const FLUSH_EVERY: u64 = 256;
 
@@ -71,10 +78,16 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+#[allow(clippy::result_large_err)] // the handshake callback's type is fixed
 async fn replay(stream: TcpStream, settings: Settings) -> anyhow::Result<()> {
-    let mut websocket = accept_async(stream).await?;
+    let mut asked = String::new();
+    let note_streams = |request: &Request, response: Response| {
+        asked = request.uri().query().unwrap_or_default().to_string();
+        Ok(response)
+    };
+    let mut websocket = accept_hdr_async(stream, note_streams).await?;
     if settings.events == 0 {
-        for event in [TRADE, DEPTH] {
+        for event in fixtures_for(&asked) {
             websocket.send(Message::Text(event.trim().into())).await?;
         }
     } else {
@@ -93,6 +106,17 @@ async fn replay(stream: TcpStream, settings: Settings) -> anyhow::Result<()> {
             _ = ping.tick() => websocket.send(Message::Ping(Bytes::new())).await?,
         }
     }
+}
+
+/// The fixtures of the streams named in a query such as `streams=btcusdt@trade/...`.
+fn fixtures_for(query: &str) -> Vec<&'static str> {
+    let asked = query.split('&').find_map(|pair| pair.strip_prefix("streams=")).unwrap_or("");
+    let asked: Vec<&str> = asked.split('/').collect();
+    let stream = |fixture: &str| {
+        let fixture: serde_json::Value = serde_json::from_str(fixture).expect("fixtures are JSON");
+        fixture["stream"].as_str().unwrap_or_default().to_string()
+    };
+    FIXTURES.into_iter().filter(|fixture| asked.contains(&stream(fixture).as_str())).collect()
 }
 
 async fn send_made_up_events(
@@ -129,4 +153,31 @@ async fn send_made_up_events(
 fn now_ms() -> i64 {
     let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
     i64::try_from(since.as_millis()).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures_for;
+
+    fn streams_sent(query: &str) -> Vec<String> {
+        fixtures_for(query)
+            .into_iter()
+            .map(|fixture| {
+                let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
+                fixture["stream"].as_str().unwrap().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sends_only_the_fixtures_of_the_streams_asked_for() {
+        // The collector's default settings.
+        let default = "streams=btcusdt@depth@100ms/btcusdt@trade/ethusdt@depth@100ms/ethusdt@trade";
+        assert_eq!(streams_sent(default), ["btcusdt@trade", "btcusdt@depth@100ms"]);
+        let new_kinds = "streams=btcusdt@aggTrade/btcusdt@kline_1m";
+        assert_eq!(streams_sent(new_kinds), ["btcusdt@aggTrade", "btcusdt@kline_1m"]);
+        // Binance's spelling only, as Binance sends nothing for "aggtrade".
+        assert!(streams_sent("streams=btcusdt@aggtrade/btcusdt@depth").is_empty());
+        assert!(streams_sent("").is_empty());
+    }
 }

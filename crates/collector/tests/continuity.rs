@@ -27,6 +27,27 @@ fn trade_of(symbol: &str, id: u64) -> String {
     )
 }
 
+fn agg_trade(id: u64) -> String {
+    agg_trade_of("BTCUSDT", id)
+}
+
+fn agg_trade_of(symbol: &str, id: u64) -> String {
+    let time = now_ms();
+    let stream = symbol.to_lowercase();
+    format!(
+        r#"{{"stream":"{stream}@aggTrade","data":{{"e":"aggTrade","E":{time},"s":"{symbol}","a":{id},"p":"1.00","q":"1.0","f":{id},"l":{id},"T":{time},"m":true,"M":true}}}}"#
+    )
+}
+
+/// A candle of BTCUSDT without trades. `age` makes the event time older.
+fn kline(closed: bool, age: u128) -> String {
+    let time = now_ms() - age;
+    let (open, close) = (time - time % 60_000, time - time % 60_000 + 59_999);
+    format!(
+        r#"{{"stream":"btcusdt@kline_1m","data":{{"e":"kline","E":{time},"s":"BTCUSDT","k":{{"t":{open},"T":{close},"s":"BTCUSDT","i":"1m","f":-1,"L":-1,"o":"1.00","c":"1.00","h":"1.00","l":"1.00","v":"0","n":0,"x":{closed},"q":"0","V":"0","Q":"0","B":"0"}}}}}}"#
+    )
+}
+
 fn depth(first: u64, last: u64) -> String {
     depth_of("btcusdt@depth@100ms", first, last)
 }
@@ -158,7 +179,75 @@ async fn reads_only_the_configured_streams() {
     assert!(metrics
         .contains(r#"depth_update_gaps_total{across_reconnect="false",stream="ethusdt@depth"} 0"#));
     assert!(!metrics.contains("@depth@100ms"), "{metrics}");
+    assert!(!metrics.contains("aggTrade"), "{metrics}");
     assert_eq!(collector.exit_status(), None);
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // the handshake callback's type is fixed
+async fn follows_aggregate_trades_and_reads_candles() {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    let (path_sender, path) = tokio::sync::oneshot::channel();
+    let events = vec![
+        // Not asked for: skipped.
+        agg_trade_of("XRPUSDT", 1),
+        // Aggregate trade 3 is missing.
+        agg_trade(1),
+        agg_trade(2),
+        agg_trade(4),
+        // A candle before and when it closes: not checked for gaps.
+        kline(false, 1),
+        kline(true, 0),
+    ];
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut path_sender = Some(path_sender);
+        let callback = |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                        response| {
+            let _ = path_sender.take().unwrap().send(request.uri().to_string());
+            Ok(response)
+        };
+        let mut socket = tokio_tungstenite::accept_hdr_async(stream, callback).await.unwrap();
+        for event in events {
+            socket.send(Message::Text(event.into())).await.unwrap();
+        }
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+
+    // Binance reads only aggTrade and kline_1m spelled so; the settings may use any case.
+    let env = [("COLLECTOR__SYMBOLS", "btcusdt"), ("COLLECTOR__STREAMS", "AGGTRADE,Kline_1m")];
+    let mut collector = Collector::start("agg-trades", &url, &env);
+    let path = tokio::time::timeout(Duration::from_secs(10), path).await.unwrap().unwrap();
+    assert_eq!(path, "/stream?streams=btcusdt@aggTrade/btcusdt@kline_1m");
+    collector.wait_for_messages(6, Duration::from_secs(15)).await;
+
+    let metrics = collector.metrics().await.unwrap();
+    let agg_trades = r#"{across_reconnect="false",symbol="BTCUSDT"}"#;
+    for (name, labels, expected) in [
+        ("agg_trade_id_gaps_total", agg_trades, 1.0),
+        ("agg_trade_ids_missed_total", agg_trades, 1.0),
+        ("events_not_checked_total", r#"{kind="aggTrade",reason="unexpected_stream"}"#, 1.0),
+        ("id_resets_total", r#"{kind="aggTrade"}"#, 0.0),
+        ("receive_lag_seconds_count", r#"{kind="aggTrade"}"#, 4.0),
+        ("receive_lag_seconds_count", r#"{kind="kline"}"#, 2.0),
+    ] {
+        assert_eq!(value(&metrics, &format!("{name}{labels}")), expected, "{name}{labels}");
+    }
+    // Neither trades nor order-book updates are read, and candles add no labels.
+    for start in ["trade_id_gaps_total{", "depth_update_gaps_total{"] {
+        assert!(!metrics.lines().any(|line| line.starts_with(start)), "{metrics}");
+    }
+    assert!(!metrics.contains("kline_1m"), "{metrics}");
+
+    let log = collector.log();
+    for line in [
+        "Gap in aggregate trades of BTCUSDT: 1 aggregate trade ids missing, 3 to 3",
+        r#"Not checked for gaps: aggTrade event for "XRPUSDT", which was not asked for"#,
+    ] {
+        assert!(log.contains(line), "{line}\n{log}");
+    }
+    assert_eq!(log.matches("Gap in").count(), 1, "{log}");
 }
 
 #[tokio::test]

@@ -16,10 +16,12 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite};
 
 const DEPTH: &str = include_str!("../../../fixtures/binance-depth.json");
+const AGG_TRADE: &str = include_str!("../../../fixtures/binance-aggtrade.json");
+const KLINE: &str = include_str!("../../../fixtures/binance-kline.json");
 
 fn kafka() -> MockCluster<'static, DefaultProducerContext> {
     let cluster = MockCluster::new(1).unwrap();
-    for topic in ["crypto.order_books", "crypto.trades"] {
+    for topic in ["crypto.order_books", "crypto.trades", "crypto.agg_trades", "crypto.klines"] {
         cluster.create_topic(topic, 1, 1).unwrap();
     }
     cluster
@@ -65,21 +67,34 @@ fn read(kafka: &MockCluster<'static, DefaultProducerContext>, topic: &str) -> Ve
 #[tokio::test]
 async fn sends_each_event_to_its_topic_under_its_stream() {
     let kafka = kafka();
-    let url = server(vec![TRADE.trim().into(), DEPTH.trim().into()]).await;
-    let env = [("COLLECTOR__KAFKA_BROKERS", kafka.bootstrap_servers())];
+    // The candle as it was two seconds before it closed.
+    let open_kline = KLINE.replace(r#""E":1760000040000"#, r#""E":1760000038000"#);
+    let open_kline = open_kline.replace(r#""x":true"#, r#""x":false"#);
+    let events =
+        [TRADE, DEPTH, AGG_TRADE, &open_kline, KLINE].map(|event| event.trim().to_string());
+    let url = server(events.to_vec()).await;
+    let env = [
+        ("COLLECTOR__KAFKA_BROKERS", kafka.bootstrap_servers()),
+        ("COLLECTOR__STREAMS", "trade,depth@100ms,aggTrade,kline_1m".to_string()),
+    ];
     let env = env.each_ref().map(|(name, value)| (*name, value.as_str()));
     let mut collector = Collector::start("kafka-topics", &url, &env);
-    collector.wait_for_messages(2, Duration::from_secs(10)).await;
+    collector.wait_for_messages(5, Duration::from_secs(10)).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    for (topic, key, kind) in [
-        ("crypto.trades", "btcusdt@trade", r#"{"Trade":"#),
-        ("crypto.order_books", "btcusdt@depth@100ms", r#"{"OrderBook":"#),
+    for (topic, key, kind, count) in [
+        ("crypto.trades", "btcusdt@trade", r#"{"Trade":"#, 1),
+        ("crypto.order_books", "btcusdt@depth@100ms", r#"{"OrderBook":"#, 1),
+        ("crypto.agg_trades", "btcusdt@aggTrade", r#"{"AggTrade":"#, 1),
+        // Every change of a candle: the processor stores the closed one.
+        ("crypto.klines", "btcusdt@kline_1m", r#"{"Kline":"#, 2),
     ] {
         let messages = read(&kafka, topic);
-        assert_eq!(messages.len(), 1, "{topic}");
-        assert_eq!(messages[0].key().unwrap(), key.as_bytes());
-        assert!(messages[0].payload().unwrap().starts_with(kind.as_bytes()), "{topic}");
+        assert_eq!(messages.len(), count, "{topic}");
+        for message in &messages {
+            assert_eq!(message.key().unwrap(), key.as_bytes());
+            assert!(message.payload().unwrap().starts_with(kind.as_bytes()), "{topic}");
+        }
     }
 }
 

@@ -1,7 +1,8 @@
 //! Finds holes in the event streams. Holes are counted and logged, never filled.
 //!
-//! Binance numbers the trades of each symbol 1, 2, 3, ... (`t`), and each order-book
-//! update covers the update ids `U` to `u`, so the next one starts at `u + 1`.
+//! Binance numbers the trades of each symbol 1, 2, 3, ... (`t`), and the aggregate
+//! trades the same way (`a`). Each order-book update covers the update ids `U` to `u`,
+//! so the next one starts at `u + 1`. Candles have no such ids and are not checked.
 //!
 //! Only the symbols and streams that the collector asked for are followed. The names
 //! in the events come from the server, so this keeps the memory and the metric labels
@@ -31,9 +32,9 @@ pub enum Finding {
 /// Events that should have come between two received events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Gap {
-    /// `trade` or `depth`.
+    /// `trade`, `aggTrade` or `depth`.
     pub kind: &'static str,
-    /// The symbol for trades, the stream for order-book updates.
+    /// The symbol for trades and aggregate trades, the stream for order-book updates.
     pub key: String,
     /// The id that was due.
     pub expected: u64,
@@ -44,7 +45,7 @@ pub struct Gap {
 }
 
 impl Gap {
-    /// How many trade ids or update ids are missing.
+    /// How many trade ids, aggregate trade ids or update ids are missing.
     pub fn missing(&self) -> u64 {
         self.received - self.expected
     }
@@ -53,9 +54,9 @@ impl Gap {
 /// An id that moved too far from the one before it: see [`MAX_JUMP`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reset {
-    /// `trade` or `depth`.
+    /// `trade`, `aggTrade` or `depth`.
     pub kind: &'static str,
-    /// The symbol for trades, the stream for order-book updates.
+    /// The symbol for trades and aggregate trades, the stream for order-book updates.
     pub key: String,
     /// The last id before the jump.
     pub previous: u64,
@@ -66,7 +67,7 @@ pub struct Reset {
 /// An event that was not checked for gaps. It is still sent to Kafka.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skipped {
-    /// `trade` or `depth`.
+    /// `trade`, `aggTrade` or `depth`.
     pub kind: &'static str,
     /// The symbol or stream named in the event.
     pub key: String,
@@ -75,7 +76,8 @@ pub struct Skipped {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SkipReason {
-    /// A symbol (trades) or stream (order-book updates) that the collector did not ask for.
+    /// A symbol (trades, aggregate trades) or stream (order-book updates) that the
+    /// collector did not ask for.
     UnexpectedStream,
     /// An order-book update whose first id `U` is larger than its last id `u`.
     FirstIdAfterLast,
@@ -93,7 +95,8 @@ impl SkipReason {
     }
 }
 
-/// The last id seen per symbol (trades) and per stream (order-book updates).
+/// The last id seen per symbol (trades, aggregate trades) and per stream (order-book
+/// updates).
 ///
 /// It is kept across reconnects, so that a hole caused by a reconnect is found too.
 /// The first event of each symbol and stream after the collector starts is never a gap.
@@ -102,22 +105,28 @@ pub struct Continuity {
     connection: u64,
     /// key -> (last id, connection it came on), `None` before the first event.
     trades: HashMap<String, Option<(u64, u64)>>,
+    agg_trades: HashMap<String, Option<(u64, u64)>>,
     depth: HashMap<String, Option<(u64, u64)>>,
 }
 
 impl Continuity {
     /// Follow these streams, such as `btcusdt@trade` and `btcusdt@depth@100ms`.
-    /// Trades are followed per symbol, in upper case as Binance sends it.
+    /// Trades and aggregate trades are followed per symbol, in upper case as Binance
+    /// sends it. Candles (`btcusdt@kline_1m`) are not followed.
     pub fn new(streams: &[String]) -> Self {
         let mut trades = HashMap::new();
+        let mut agg_trades = HashMap::new();
         let mut depth = HashMap::new();
         for stream in streams {
-            match stream.strip_suffix("@trade") {
-                Some(symbol) => trades.insert(symbol.to_uppercase(), None),
-                None => depth.insert(stream.clone(), None),
-            };
+            if let Some(symbol) = stream.strip_suffix("@trade") {
+                trades.insert(symbol.to_uppercase(), None);
+            } else if let Some(symbol) = stream.strip_suffix("@aggTrade") {
+                agg_trades.insert(symbol.to_uppercase(), None);
+            } else if !stream.ends_with("@kline_1m") {
+                depth.insert(stream.clone(), None);
+            }
         }
-        Self { connection: 0, trades, depth }
+        Self { connection: 0, trades, agg_trades, depth }
     }
 
     /// Note that the events from now on come on a new connection.
@@ -132,6 +141,13 @@ impl Continuity {
             NormalizedMessage::Trade(trade) => {
                 ("trade", &mut self.trades, &trade.symbol, trade.trade_id, trade.trade_id)
             }
+            NormalizedMessage::AggTrade(trade) => (
+                "aggTrade",
+                &mut self.agg_trades,
+                &trade.symbol,
+                trade.agg_trade_id,
+                trade.agg_trade_id,
+            ),
             NormalizedMessage::OrderBook(book) => (
                 "depth",
                 &mut self.depth,
@@ -139,6 +155,7 @@ impl Continuity {
                 book.first_update_id,
                 book.final_update_id,
             ),
+            NormalizedMessage::Kline(_) => return None,
         };
         let skip = |reason| Some(Finding::Skipped(Skipped { kind, key: key.clone(), reason }));
 
@@ -185,7 +202,7 @@ impl Continuity {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crypto_shared::{OrderBookUpdate, Trade};
+    use crypto_shared::{AggTrade, Kline, OrderBookUpdate, Trade};
 
     fn trade(symbol: &str, id: u64) -> NormalizedMessage {
         NormalizedMessage::Trade(Trade {
@@ -197,6 +214,45 @@ mod tests {
             timestamp: 0,
             is_buyer_maker: false,
             event_time: None,
+        })
+    }
+
+    fn agg_trade(symbol: &str, id: u64) -> NormalizedMessage {
+        NormalizedMessage::AggTrade(AggTrade {
+            stream_id: format!("{}@aggTrade", symbol.to_lowercase()),
+            symbol: symbol.to_string(),
+            agg_trade_id: id,
+            price: "1".to_string(),
+            quantity: "1".to_string(),
+            first_trade_id: 1,
+            last_trade_id: 1,
+            timestamp: 0,
+            is_buyer_maker: false,
+            event_time: 0,
+        })
+    }
+
+    fn kline(symbol: &str, open_time: i64) -> NormalizedMessage {
+        let price = "1".to_string();
+        NormalizedMessage::Kline(Kline {
+            stream_id: format!("{}@kline_1m", symbol.to_lowercase()),
+            symbol: symbol.to_string(),
+            interval: "1m".to_string(),
+            open_time,
+            close_time: open_time + 59_999,
+            open: price.clone(),
+            high: price.clone(),
+            low: price.clone(),
+            close: price.clone(),
+            volume: price.clone(),
+            quote_volume: price.clone(),
+            taker_buy_volume: price.clone(),
+            taker_buy_quote_volume: price,
+            trade_count: 0,
+            first_trade_id: -1,
+            last_trade_id: -1,
+            is_closed: true,
+            event_time: open_time + 60_000,
         })
     }
 
@@ -216,9 +272,17 @@ mod tests {
         Gap { kind, key: key.to_string(), expected, received, across_reconnect: across }
     }
 
-    /// Follows trades of BTCUSDT and ETHUSDT and two order-book streams of BTCUSDT.
+    /// Follows trades of BTCUSDT and ETHUSDT, aggregate trades of BTCUSDT and two
+    /// order-book streams of BTCUSDT. Reads the candles of BTCUSDT too.
     fn following() -> Continuity {
-        let streams = ["btcusdt@trade", "ethusdt@trade", "btcusdt@depth@100ms", "btcusdt@depth"];
+        let streams = [
+            "btcusdt@trade",
+            "ethusdt@trade",
+            "btcusdt@aggTrade",
+            "btcusdt@kline_1m",
+            "btcusdt@depth@100ms",
+            "btcusdt@depth",
+        ];
         Continuity::new(&streams.map(String::from))
     }
 
@@ -384,6 +448,7 @@ mod tests {
             continuity.check(&depth(&format!("s{n}@depth"), 1, 1));
         }
         assert_eq!(continuity.trades.len(), 2);
+        assert_eq!(continuity.agg_trades.len(), 1);
         assert_eq!(continuity.depth.len(), 2);
 
         // The streams that were asked for are still checked.
@@ -433,6 +498,33 @@ mod tests {
         assert_eq!(continuity.check(&depth(stream, far, far + 3)), reset("depth", stream, 5, far));
         assert_eq!(continuity.check(&depth(stream, far + 4, far + 4)), None);
         assert_eq!(found_gap(continuity.check(&depth(stream, far + 7, far + 7))).missing(), 2);
+    }
+
+    #[test]
+    fn aggregate_trades_are_followed_per_symbol_apart_from_trades() {
+        let mut continuity = following();
+        continuity.check(&trade("BTCUSDT", 100));
+        assert_eq!(continuity.check(&agg_trade("BTCUSDT", 7)), None);
+        assert_eq!(continuity.check(&agg_trade("BTCUSDT", 8)), None);
+        let found = found_gap(continuity.check(&agg_trade("BTCUSDT", 11)));
+        assert_eq!(found, gap("aggTrade", "BTCUSDT", 9, 11, false));
+        assert_eq!(found.missing(), 2);
+        // The trade ids go on from their own last id.
+        assert_eq!(continuity.check(&trade("BTCUSDT", 101)), None);
+        assert_eq!(
+            continuity.check(&agg_trade("ETHUSDT", 1)),
+            skipped("aggTrade", "ETHUSDT", SkipReason::UnexpectedStream)
+        );
+    }
+
+    #[test]
+    fn candles_are_not_checked() {
+        let mut continuity = following();
+        for open_time in [0, 60_000, 300_000, 60_000] {
+            assert_eq!(continuity.check(&kline("BTCUSDT", open_time)), None);
+            assert_eq!(continuity.check(&kline("XRPUSDT", open_time)), None);
+        }
+        assert_eq!(continuity.depth.len(), 2);
     }
 
     #[test]

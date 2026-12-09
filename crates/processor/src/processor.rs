@@ -95,7 +95,7 @@ impl Processor {
             "Seconds from the exchange's event time to the database commit that stored the event",
         )?;
         let pool = store::connect(&config.postgres_url).await?;
-        consumer.subscribe(&[&config.kafka_topic_order_books, &config.kafka_topic_trades])?;
+        consumer.subscribe(&config.topics())?;
 
         let metrics = Arc::new(metrics);
         Ok(Self { config, consumer, dlq_producer, pool, metrics, store_lag })
@@ -242,6 +242,9 @@ impl Processor {
         let mut unusable: Vec<(usize, String)> = Vec::new();
         for (index, entry) in batch.entries().iter().enumerate() {
             match &entry.message {
+                // Binance sends a candle again each time it changes: only the closed one
+                // is stored.
+                Ok(NormalizedMessage::Kline(kline)) if !kline.is_closed => {}
                 Ok(message) => {
                     messages.push(message);
                     entry_of_message.push(index);
@@ -258,10 +261,13 @@ impl Processor {
                 let lag = lag_seconds(message.event_time(), now);
                 self.store_lag.with_label_values(&[message.kind()]).observe(lag);
             }
-            let (trades, books) = (written.trades, written.order_books);
             let rejected = written.rejected.len();
-            let repeated = messages.len() as u64 - trades - books - rejected as u64;
-            info!("Flushed {trades} trades and {books} order books ({repeated} already stored)");
+            let repeated = messages.len() as u64 - written.rows() - rejected as u64;
+            info!(
+                "Flushed {} trades, {} aggregate trades, {} order books and {} klines \
+                 ({repeated} already stored)",
+                written.trades, written.agg_trades, written.order_books, written.klines
+            );
             for (message, reason) in written.rejected {
                 self.metrics.increment_errors();
                 unusable.push((entry_of_message[message], shorten(&reason)));
