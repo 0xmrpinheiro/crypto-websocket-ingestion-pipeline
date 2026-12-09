@@ -16,6 +16,11 @@ All notable changes to this project are listed here. The format follows
 
 - serde, serde_core and serde_derive are now 1.0.230, and pin-project-lite is now
   0.2.19. The versions in `Cargo.lock` had been yanked.
+- The collector compresses Kafka messages with LZ4 instead of snappy. librdkafka
+  built on Windows has no snappy, so the collector could not start there. Every
+  librdkafka build has LZ4.
+- CI also builds and tests the programs on macOS and Windows, outside Docker. The
+  README's "Supported" and "Development" say what works there.
 
 ### Security
 
