@@ -29,10 +29,11 @@ Local WebSocket replay or Binance Spot -> Rust collector -> Kafka -> Rust proces
 - Getting events from Binance into Kafka is best effort. Events can be lost on
   the way, for example while the collector is stopped or reconnecting. See
   [What can be lost](#what-can-be-lost).
-- The collector counts the holes it sees in trade ids and order-book update ids,
-  logs them and shows them in [`/metrics`](#metrics). It can fetch the missing
-  trades over Binance's REST API, if you turn that on: see
-  [Trade backfill](#trade-backfill). It never fills holes in order-book updates.
+- The collector counts the holes it sees in trade ids, aggregate trade ids and
+  order-book update ids, logs them and shows them in [`/metrics`](#metrics). It can
+  fetch the missing trades over Binance's REST API, if you turn that on: see
+  [Trade backfill](#trade-backfill). It never fills holes in aggregate trades or
+  order-book updates.
 - From Kafka into PostgreSQL it is at least once, and each event is stored once.
 - It does not fetch an order-book snapshot over REST and does not rebuild the
   order book. Order-book rows are deltas. After a gap, nothing catches up.
@@ -326,8 +327,9 @@ About the gap counters:
   right ones counts two resets. For scale: the busiest rate in the recording in
   [Disk use](#disk-use-and-kafka-retention) was about 11,700 trades a minute for one
   symbol, about 17 million trade ids a day.
-- Nothing fetches missing order-book updates. Missing trades are fetched only by the
-  [trade backfill](#trade-backfill), which is off by default.
+- Nothing fetches missing order-book updates, aggregate trades or candles. Missing
+  trades are fetched only by the [trade backfill](#trade-backfill), which is off by
+  default.
 
 The lag histograms compare the exchange's clock with this machine's clock, so a
 clock that is off makes them wrong by the same amount. A lag below 0 counts as 0.
